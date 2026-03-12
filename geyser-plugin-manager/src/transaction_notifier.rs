@@ -2,7 +2,7 @@
 use {
     crate::geyser_plugin_manager::GeyserPluginManager,
     agave_geyser_plugin_interface::{
-        geyser_plugin_interface::{ReplicaTransactionInfoV4, ReplicaTransactionInfoVersions},
+        geyser_plugin_interface::{ReplicaTransactionInfoV5, ReplicaTransactionInfoVersions},
         transaction_status_meta as mirror,
     },
     arc_swap::ArcSwap,
@@ -11,6 +11,7 @@ use {
     solana_account_decoder_client_types::token::UiTokenAmount,
     solana_clock::{BankId, Slot},
     solana_hash::Hash,
+    solana_pubkey::Pubkey,
     solana_rpc::transaction_notifier_interface::TransactionNotifier,
     solana_signature::Signature,
     solana_transaction::versioned::VersionedTransaction,
@@ -40,6 +41,7 @@ impl TransactionNotifier for TransactionNotifierImpl {
         is_vote: bool,
         transaction_status_meta: &TransactionStatusMeta,
         transaction: &VersionedTransaction,
+        pre_accounts_data: &[(Pubkey, Vec<u8>)],
     ) {
         let plugin_manager = self.plugin_manager.load();
 
@@ -154,13 +156,14 @@ impl TransactionNotifier for TransactionNotifierImpl {
             cost_units: *cost_units,
         };
 
-        let transaction_log_info = ReplicaTransactionInfoV4 {
+        let transaction_log_info = ReplicaTransactionInfoV5 {
             index,
             message_hash,
             signature,
             is_vote,
             transaction,
             transaction_status_meta: &transaction_status_meta,
+            pre_accounts_data,
         };
 
         for plugin in plugin_manager.plugins.iter() {
@@ -168,7 +171,7 @@ impl TransactionNotifier for TransactionNotifierImpl {
                 continue;
             }
             match plugin.notify_transaction_for_bank(
-                ReplicaTransactionInfoVersions::V0_0_4(&transaction_log_info),
+                ReplicaTransactionInfoVersions::V0_0_5(&transaction_log_info),
                 slot,
                 bank_id,
             ) {
@@ -350,7 +353,9 @@ mod tests {
             slot: Slot,
             bank_id: BankId,
         ) -> Result<()> {
-            let ReplicaTransactionInfoVersions::V0_0_4(info) = transaction_info;
+            let ReplicaTransactionInfoVersions::V0_0_5(info) = transaction_info else {
+                panic!("expected V0_0_5 transaction info");
+            };
             self.captured.lock().unwrap().push(format!(
                 "{:?}",
                 (
@@ -457,6 +462,7 @@ mod tests {
             false,
             &meta,
             &transaction,
+            &[],
         );
 
         // Build the expected mirror view the same way the conversion does.
@@ -546,6 +552,7 @@ mod tests {
             true,
             &ok_meta,
             &transaction,
+            &[],
         );
         let expected_ok_meta = mirror::TransactionStatusMeta {
             status: Ok(()),

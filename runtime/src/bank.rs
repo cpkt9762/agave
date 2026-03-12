@@ -170,6 +170,7 @@ use {
     solana_svm::{
         account_loader::LoadedTransaction,
         account_overrides::AccountOverrides,
+        pre_accounts_collector::PreAccountsCollector,
         rollback_accounts::RollbackAccounts,
         transaction_balances::{BalanceCollector, SvmTokenInfo},
         transaction_commit_result::{CommittedTransaction, TransactionCommitResult},
@@ -366,6 +367,7 @@ pub struct LoadAndExecuteTransactionsOutput {
     // Balances accumulated for TransactionStatusSender when transaction
     // balance recording is enabled.
     pub balance_collector: Option<BalanceCollector>,
+    pub pre_accounts_collector: Option<PreAccountsCollector>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -4053,12 +4055,14 @@ impl Bank {
                     enable_log_recording: true,
                     enable_return_data_recording: true,
                     enable_transaction_balance_recording: true,
+                    enable_pre_accounts_recording: false,
                 },
                 drop_on_failure: false,
                 all_or_nothing: false,
                 strict_nonce_size_check: true,
                 drop_noop_transactions: true,
                 drop_bail_out_transactions: true,
+                pre_accounts_program_ids: None,
             },
         );
 
@@ -4423,6 +4427,7 @@ impl Bank {
             processing_results: sanitized_output.processing_results,
             processed_counts,
             balance_collector: sanitized_output.balance_collector,
+            pre_accounts_collector: sanitized_output.pre_accounts_collector,
         }
     }
 
@@ -4859,12 +4864,17 @@ impl Bank {
         recording_config: ExecutionRecordingConfig,
         timings: &mut ExecuteTimings,
         log_messages_bytes_limit: Option<usize>,
-    ) -> (Vec<TransactionCommitResult>, Option<BalanceCollector>) {
+    ) -> (
+        Vec<TransactionCommitResult>,
+        Option<BalanceCollector>,
+        Option<PreAccountsCollector>,
+    ) {
         self.do_load_execute_and_commit_transactions_with_pre_commit_callback(
             batch,
             recording_config,
             timings,
             log_messages_bytes_limit,
+            None,
             None::<fn(&_) -> _>,
         )
         .unwrap()
@@ -4877,12 +4887,40 @@ impl Bank {
         timings: &mut ExecuteTimings,
         log_messages_bytes_limit: Option<usize>,
         pre_commit_callback: impl FnOnce(&[TransactionProcessingResult]) -> Result<()>,
-    ) -> Result<(Vec<TransactionCommitResult>, Option<BalanceCollector>)> {
+    ) -> Result<(
+        Vec<TransactionCommitResult>,
+        Option<BalanceCollector>,
+        Option<PreAccountsCollector>,
+    )> {
         self.do_load_execute_and_commit_transactions_with_pre_commit_callback(
             batch,
             recording_config,
             timings,
             log_messages_bytes_limit,
+            None,
+            Some(pre_commit_callback),
+        )
+    }
+
+    pub fn load_execute_and_commit_transactions_with_pre_commit_callback_and_pre_accounts(
+        &self,
+        batch: &TransactionBatch<impl TransactionWithMeta>,
+        recording_config: ExecutionRecordingConfig,
+        timings: &mut ExecuteTimings,
+        log_messages_bytes_limit: Option<usize>,
+        pre_accounts_program_ids: Option<&HashSet<Pubkey>>,
+        pre_commit_callback: impl FnOnce(&[TransactionProcessingResult]) -> Result<()>,
+    ) -> Result<(
+        Vec<TransactionCommitResult>,
+        Option<BalanceCollector>,
+        Option<PreAccountsCollector>,
+    )> {
+        self.do_load_execute_and_commit_transactions_with_pre_commit_callback(
+            batch,
+            recording_config,
+            timings,
+            log_messages_bytes_limit,
+            pre_accounts_program_ids,
             Some(pre_commit_callback),
         )
     }
@@ -4893,13 +4931,19 @@ impl Bank {
         recording_config: ExecutionRecordingConfig,
         timings: &mut ExecuteTimings,
         log_messages_bytes_limit: Option<usize>,
+        pre_accounts_program_ids: Option<&HashSet<Pubkey>>,
         pre_commit_callback: Option<impl FnOnce(&[TransactionProcessingResult]) -> Result<()>>,
-    ) -> Result<(Vec<TransactionCommitResult>, Option<BalanceCollector>)> {
+    ) -> Result<(
+        Vec<TransactionCommitResult>,
+        Option<BalanceCollector>,
+        Option<PreAccountsCollector>,
+    )> {
         let execution_guard = self.try_enter_transaction_execution();
         let LoadAndExecuteTransactionsOutput {
             processing_results,
             processed_counts,
             balance_collector,
+            pre_accounts_collector,
         } = if let Some(execution_guard) = execution_guard.as_ref() {
             execution_guard.load_and_execute_transactions(
                 batch,
@@ -4916,6 +4960,7 @@ impl Bank {
                     strict_nonce_size_check: false,
                     drop_noop_transactions: false,
                     drop_bail_out_transactions: false,
+                    pre_accounts_program_ids,
                 },
             )
         } else {
@@ -4937,7 +4982,7 @@ impl Bank {
             Self::create_commit_results(processing_results)
         };
         drop(execution_guard);
-        Ok((commit_results, balance_collector))
+        Ok((commit_results, balance_collector, pre_accounts_collector))
     }
 
     /// Process a Transaction. This is used for unit tests and simply calls the vector
@@ -4962,6 +5007,7 @@ impl Bank {
                 enable_log_recording: true,
                 enable_return_data_recording: true,
                 enable_transaction_balance_recording: false,
+                enable_pre_accounts_recording: false,
             },
             &mut ExecuteTimings::default(),
             Some(1000 * 1000),
