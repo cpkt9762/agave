@@ -16,6 +16,7 @@ all-features = true
 rustdoc-args = ["--cfg=docsrs"]
 
 [dependencies]
+arc-swap = { workspace = true }
 log = { workspace = true, features = ["std"] }
 solana-bls-signatures = { workspace = true }
 solana-clock = { workspace = true }
