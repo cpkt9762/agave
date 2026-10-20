@@ -170,6 +170,7 @@ dependencies = [
 name = "agave-geyser-plugin-interface"
 version = "5.0.0"
 dependencies = [
+ "arc-swap",
  "log",
  "solana-bls-signatures",
  "solana-clock 4.0.0",
@@ -9312,6 +9313,7 @@ dependencies = [
  "agave-transaction-view",
  "agave-votor-messages",
  "anyhow",
+ "arc-swap",
  "assert_matches",
  "atomic-wait",
  "bitflags 2.13.2",
@@ -12026,6 +12028,7 @@ dependencies = [
  "agave-banking-stage-ingress-types",
  "agave-jemalloc",
  "agave-logger",
+ "arc-swap",
  "assert_matches",
  "crossbeam-channel",
  "dashmap",
