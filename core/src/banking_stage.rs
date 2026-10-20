@@ -1758,6 +1758,7 @@ mod tests {
                     None,
                     replay_vote_sender,
                     None,
+                    None,
                     bank_forks.clone(), // keep a local-copy of bank-forks so worker threads do not lose weak access to bank-forks
                     SharedAlpenglowSlotClock::default(),
                     Some(Arc::new(PrioritizationFeeCache::new(0u64))),

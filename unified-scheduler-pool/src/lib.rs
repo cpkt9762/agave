@@ -3375,7 +3375,7 @@ mod tests {
         let bank = Bank::new_for_tests(&genesis_config);
         let (bank, _bank_forks) = setup_dummy_fork_graph(bank);
         let pool = SchedulerPool::<PooledScheduler<StallingHandler>, _>::new(
-            None, None, None, None, None, None,
+            None, None, None, None, None, None, None,
         );
 
         // This variable tracks the cumulative count of transactions since genesis, which is
