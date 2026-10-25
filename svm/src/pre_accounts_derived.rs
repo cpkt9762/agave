@@ -19,6 +19,8 @@ const DLMM: Pubkey = pubkey!("LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo");
 const WHIRLPOOL: Pubkey = pubkey!("whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc");
 const DLMM_DISCRIMINATOR: [u8; 8] = [0x21, 0x0b, 0x31, 0x62, 0xb5, 0x65, 0xb1, 0x0d];
 const WHIRLPOOL_DISCRIMINATOR: [u8; 8] = [0x3f, 0x95, 0xd1, 0x0c, 0xe1, 0x80, 0x63, 0x09];
+// Official whirlpools/programs/whirlpool/src/math/tick_math.rs::MIN_SQRT_PRICE_X64.
+const WHIRLPOOL_MIN_SQRT_PRICE_X64: u128 = 4_295_048_016;
 static KEY_LIMIT_POOLS: AtomicU64 = AtomicU64::new(0);
 static BYTE_LIMIT_POOLS: AtomicU64 = AtomicU64::new(0);
 
@@ -131,7 +133,15 @@ fn whirlpool_keys(pool: &Pubkey, data: &[u8]) -> Option<Vec<Pubkey>> {
     }
     let spacing = u16::from_le_bytes(data.get(41..43)?.try_into().ok()?);
     let tick = read_i32(data, 81)?;
-    if spacing == 0 || !(-443_636..=443_636).contains(&tick) {
+    if spacing == 0 || !(-443_637..=443_636).contains(&tick) {
+        return None;
+    }
+    // An A->B swap at the minimum price persists MIN_TICK_INDEX - 1.
+    // Accept that endpoint only with its actual minimum sqrt price; derive the
+    // window from the persisted tick rather than clamping it to MIN_TICK_INDEX.
+    if tick == -443_637
+        && u128::from_le_bytes(data.get(65..81)?.try_into().ok()?) != WHIRLPOOL_MIN_SQRT_PRICE_X64
+    {
         return None;
     }
     let step = i32::from(spacing) * 88;

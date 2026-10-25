@@ -893,7 +893,7 @@ pub fn add_args<'a>(app: App<'a, 'a>, default_args: &'a DefaultArgs) -> App<'a, 
             .multiple(true)
             .number_of_values(1)
             .possible_values(&["dlmm", "whirlpool"])
-            .help("Append pool-derived pre-execution accounts to already selected transactions. Requires a writable pool reference. Repeat for dlmm and whirlpool; default: empty (disabled)."),
+            .help("Append pool-derived pre-execution accounts to already selected transactions. Requires a writable pool reference. Repeat for whirlpool; default: empty (disabled). DLMM is temporarily rejected because deployed ELF lock-barrier evidence is incomplete."),
     )
     .arg(
         Arg::with_name("geyser_pre_accounts_derived_max_keys")

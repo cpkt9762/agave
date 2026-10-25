@@ -4405,7 +4405,7 @@ fn test_pre_accounts_cpi_real_invocation(cpi: bool) {
 // The writer need not be the DEX: this isolates snapshot ordering from DEX math.
 #[test_case(false; "earlier_batch_data_write")]
 #[test_case(true; "earlier_batch_close_tombstone")]
-fn pre_accounts_derived_batch_order_and_noninterference(close: bool) {
+fn pre_accounts_derived_readonly_pool_writer_batch_order_and_noninterference(close: bool) {
     use solana_svm::pre_accounts_derived::PreAccountsDerivationConfig;
     let whirlpool = solana_pubkey::pubkey!("whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc");
     let pool = Pubkey::new_unique();
@@ -4470,6 +4470,41 @@ fn pre_accounts_derived_batch_order_and_noninterference(close: bool) {
             .logs
             .push("Program log: account size 1".into());
     }
+    let (transactions, _) = entry.prepare_transactions();
+    let t0_pool = transactions[0]
+        .account_keys()
+        .iter()
+        .position(|key| *key == pool)
+        .expect("writer references its pool");
+    let t0_array = transactions[0]
+        .account_keys()
+        .iter()
+        .position(|key| *key == target)
+        .expect("writer references the derived array");
+    let t1_pool = transactions[1]
+        .account_keys()
+        .iter()
+        .position(|key| *key == pool)
+        .expect("selected transaction references the pool");
+    assert!(
+        !transactions[0].is_writable(t0_pool),
+        "T0 holds only a pool read lock"
+    );
+    assert!(
+        transactions[0].is_writable(t0_array),
+        "T0 can write or close the derived array"
+    );
+    assert!(
+        transactions[1].is_writable(t1_pool),
+        "T1 holds the pool write lock in the same batch"
+    );
+    assert!(
+        !transactions[1]
+            .account_keys()
+            .iter()
+            .any(|key| *key == target),
+        "T1 must obtain A through derived collection, not its original transaction keys"
+    );
     let ids = std::collections::HashSet::from([system_program::id()]);
     let mut runs = Vec::new();
     for enabled in [false, true] {

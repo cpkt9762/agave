@@ -318,3 +318,82 @@ fn pre_accounts_derived_disabled_preserves_base_entries() {
         );
     }
 }
+
+#[test_case(-443_637, WHIRLPOOL_MIN_SQRT_PRICE_X64, true; "minimum_price_persisted_tick")]
+#[test_case(-443_637, WHIRLPOOL_MIN_SQRT_PRICE_X64 + 1, false; "endpoint_requires_minimum_price")]
+#[test_case(-443_638, WHIRLPOOL_MIN_SQRT_PRICE_X64, false; "below_persisted_tick_range")]
+#[test_case(-443_636, WHIRLPOOL_MIN_SQRT_PRICE_X64, true; "minimum_tick_still_accepted")]
+fn pre_accounts_derived_whirlpool_minimum_endpoint(tick: i32, sqrt_price: u128, accepted: bool) {
+    let pool = Pubkey::new_unique();
+    let mut data = pool_data();
+    data[65..81].copy_from_slice(&sqrt_price.to_le_bytes());
+    data[81..85].copy_from_slice(&tick.to_le_bytes());
+    let keys = whirlpool_keys(&pool, &data);
+    assert_eq!(
+        keys.is_some(),
+        accepted,
+        "persisted tick={tick}, sqrt_price={sqrt_price}"
+    );
+    if accepted {
+        let keys = keys.expect("the minimum-price endpoint has a derived window");
+        assert_eq!(keys.len(), 11);
+        // With spacing=1 the active (first swap) array starts at -443696;
+        // the collection window contains five arrays on either side of it.
+        let active =
+            Pubkey::find_program_address(&[b"tick_array", pool.as_ref(), b"-443696"], &WHIRLPOOL).0;
+        assert_eq!(keys[5], active);
+        let first =
+            Pubkey::find_program_address(&[b"tick_array", pool.as_ref(), b"-444136"], &WHIRLPOOL).0;
+        assert_eq!(
+            keys[0], first,
+            "the full window is derived from the persisted tick"
+        );
+    }
+}
+
+#[test_case(true; "nonempty_data_exact_byte_budget")]
+#[test_case(false; "nonempty_data_exceeds_byte_budget_by_one")]
+fn pre_accounts_derived_nonempty_data_byte_boundary(accepted: bool) {
+    let pool = Pubkey::new_unique();
+    let keys = whirlpool_keys(&pool, &pool_data()).expect("known synthetic pool");
+    let target = *keys.last().expect("window has a final account");
+    let data = vec![0x5a; 257];
+    let mut account = AccountSharedData::new(100, data.len(), &WHIRLPOOL);
+    account.set_data_from_slice(&data);
+    let reader = Reader(RefCell::new(HashMap::from([
+        (pool, pool_account()),
+        (target, account),
+    ])));
+    let total_bytes = keys.len() * std::mem::size_of::<PreAccountEntry>() + data.len();
+    let mut entries = Vec::new();
+    append_derived_accounts(
+        &reader,
+        &transaction(&[pool], true, &[]),
+        &mut entries,
+        &PreAccountsDerivationConfig {
+            whirlpool: true,
+            max_bytes: total_bytes - usize::from(!accepted),
+            ..Default::default()
+        },
+    );
+    if accepted {
+        assert_eq!(entries.len(), 11);
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| std::mem::size_of::<PreAccountEntry>() + entry.data.len())
+                .sum::<usize>(),
+            total_bytes
+        );
+        let copied = entries
+            .iter()
+            .find(|entry| entry.pubkey == target)
+            .expect("nonempty final array copied");
+        assert_eq!(copied.data, data);
+    } else {
+        assert!(
+            entries.is_empty(),
+            "one extra data byte rejects the whole pool, including the ten staged absence entries"
+        );
+    }
+}
