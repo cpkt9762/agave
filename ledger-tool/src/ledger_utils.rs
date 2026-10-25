@@ -421,6 +421,7 @@ pub fn load_and_process_ledger(
                 no_prioritization_fee_cache,
                 None,
                 process_options.pre_accounts_program_ids.clone(),
+                None, // CPI capture is only configured by the validator CLI.
             );
             bank_forks
                 .write()

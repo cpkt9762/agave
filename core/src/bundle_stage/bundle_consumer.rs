@@ -17,6 +17,7 @@ use {
         poh_recorder::PohRecorderError,
         transaction_recorder::{RecordTransactionsTimings, TransactionRecorder},
     },
+    solana_pubkey::Pubkey,
     solana_runtime::{
         bank::{
             Bank, LoadAndExecuteTransactionsOutput, entry_bytes_budget::EntryBytesReserveError,
@@ -30,8 +31,10 @@ use {
     },
     solana_transaction::TransactionError,
     std::{
+        collections::HashSet,
         iter::repeat,
         num::Saturating,
+        sync::Arc,
         thread::sleep,
         time::{Duration, Instant},
         vec,
@@ -42,6 +45,7 @@ pub struct BundleConsumer {
     committer: Committer,
     transaction_recorder: TransactionRecorder,
     log_messages_bytes_limit: Option<usize>,
+    pre_accounts_cpi_program_ids: Option<Arc<HashSet<Pubkey>>>,
 }
 
 impl BundleConsumer {
@@ -49,11 +53,13 @@ impl BundleConsumer {
         committer: Committer,
         transaction_recorder: TransactionRecorder,
         log_messages_bytes_limit: Option<usize>,
+        pre_accounts_cpi_program_ids: Option<Arc<HashSet<Pubkey>>>,
     ) -> Self {
         Self {
             committer,
             transaction_recorder,
             log_messages_bytes_limit,
+            pre_accounts_cpi_program_ids,
         }
     }
 
@@ -328,17 +334,25 @@ impl BundleConsumer {
                     account_overrides: None,
                     log_messages_bytes_limit: self.log_messages_bytes_limit,
                     limit_to_load_programs: true,
-                    recording_config: ExecutionRecordingConfig::new_single_setting(
-                        transaction_status_sender_enabled
-                    ),
+                    recording_config: ExecutionRecordingConfig {
+                        enable_pre_accounts_recording: self
+                            .pre_accounts_cpi_program_ids
+                            .as_ref()
+                            .is_some_and(|ids| !ids.is_empty()),
+                        ..ExecutionRecordingConfig::new_single_setting(
+                            transaction_status_sender_enabled
+                        )
+                    },
                     drop_on_failure: true,
                     all_or_nothing: true,
                     strict_nonce_size_check: true,
                     drop_noop_transactions: true,
                     drop_bail_out_transactions: true,
                     pre_accounts_program_ids: None,
+                    pre_accounts_cpi_program_ids: self.pre_accounts_cpi_program_ids.as_deref(),
                 }
-            ));
+            )
+        );
         execute_and_commit_timings.load_execute_us = load_execute_us;
 
         let LoadAndExecuteTransactionsOutput {
@@ -576,7 +590,7 @@ mod tests {
             Some(Arc::new(PrioritizationFeeCache::new(0u64))),
         );
         let consumer =
-            BundleConsumer::new(committer, TransactionRecorder::new(record_sender), None);
+            BundleConsumer::new(committer, TransactionRecorder::new(record_sender), None, None);
         (consumer, record_receiver, replay_vote_receiver)
     }
 
