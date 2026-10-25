@@ -1696,14 +1696,8 @@ fn parse_pre_accounts_derivation(
 ) -> Result<solana_core::validator::PreAccountsDerivationConfig, clap::Error> {
     let protocols = matches.values_of("geyser_pre_accounts_derive");
     let protocols: HashSet<_> = protocols.into_iter().flatten().collect();
-    if protocols.contains("dlmm") {
-        return Err(clap::Error::with_description(
-            "DLMM 派生锁屏障证据未完成：ELF 入口 ClaimProtocolFee2 未在官方 IDL 中，写入范围未证明。报告：/Users/pingzi/data/sol-arb/stage2-20261026/w90-u5-derived/REPORT.md（返修 1）",
-            clap::ErrorKind::ValueValidation,
-        ));
-    }
     Ok(solana_core::validator::PreAccountsDerivationConfig {
-        dlmm: false,
+        dlmm: protocols.contains("dlmm"),
         whirlpool: protocols.contains("whirlpool"),
         max_keys: value_t!(matches, "geyser_pre_accounts_derived_max_keys", usize)?,
         max_bytes: value_t!(matches, "geyser_pre_accounts_derived_max_bytes", usize)?,
@@ -1774,11 +1768,13 @@ mod pre_accounts_cpi_tests {
         assert!(help.contains("--geyser-pre-accounts-derived-max-keys <COUNT>"));
         assert!(help.contains("--geyser-pre-accounts-derived-max-bytes <BYTES>"));
         assert!(help.contains("default: empty (disabled)"));
+        assert!(help.contains("Repeat for dlmm and whirlpool"));
+        assert!(!help.contains("temporarily rejected"));
         print!("{help}");
     }
 
     #[test]
-    fn pre_accounts_derived_cli_rejects_unproven_dlmm() {
+    fn pre_accounts_derived_cli_enables_proven_dlmm() {
         let defaults = crate::cli::DefaultArgs::default();
         let app = super::super::args::add_args(clap::App::new("agave-validator"), &defaults);
         for protocols in [
@@ -1786,6 +1782,7 @@ mod pre_accounts_cpi_tests {
             vec!["whirlpool", "dlmm"],
             vec!["dlmm", "dlmm"],
         ] {
+            let expected_whirlpool = protocols.contains(&"whirlpool");
             let mut argv = vec!["agave-validator"];
             for protocol in protocols {
                 argv.extend(["--geyser-pre-accounts-derive", protocol]);
@@ -1794,17 +1791,16 @@ mod pre_accounts_cpi_tests {
                 .clone()
                 .get_matches_from_safe(argv)
                 .expect("recognized protocol values reach the startup policy parser");
-            let error = parse_pre_accounts_derivation(&matches)
-                .expect_err("DLMM must be explicitly rejected before validator construction");
-            assert_eq!(error.kind, clap::ErrorKind::ValueValidation);
-            let message = error.to_string();
-            assert!(message.contains("DLMM 派生锁屏障证据未完成：ELF 入口 ClaimProtocolFee2 未在官方 IDL 中，写入范围未证明"));
+            let config = parse_pre_accounts_derivation(&matches)
+                .expect("proven DLMM policy parses without rejecting startup");
             assert!(
-                message.contains(
-                    "/Users/pingzi/data/sol-arb/stage2-20261026/w90-u5-derived/REPORT.md"
-                )
+                config.dlmm,
+                "single and repeated DLMM flags enable the protocol"
             );
-            print!("{message}");
+            assert_eq!(
+                config.whirlpool, expected_whirlpool,
+                "combining protocols enables both, without enabling Whirlpool implicitly"
+            );
         }
     }
 
