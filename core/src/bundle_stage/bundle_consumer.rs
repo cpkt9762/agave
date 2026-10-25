@@ -46,6 +46,7 @@ pub struct BundleConsumer {
     transaction_recorder: TransactionRecorder,
     log_messages_bytes_limit: Option<usize>,
     pre_accounts_cpi_program_ids: Option<Arc<HashSet<Pubkey>>>,
+    pre_accounts_derivation: solana_svm::pre_accounts_derived::PreAccountsDerivationConfig,
 }
 
 impl BundleConsumer {
@@ -54,12 +55,14 @@ impl BundleConsumer {
         transaction_recorder: TransactionRecorder,
         log_messages_bytes_limit: Option<usize>,
         pre_accounts_cpi_program_ids: Option<Arc<HashSet<Pubkey>>>,
+        pre_accounts_derivation: solana_svm::pre_accounts_derived::PreAccountsDerivationConfig,
     ) -> Self {
         Self {
             committer,
             transaction_recorder,
             log_messages_bytes_limit,
             pre_accounts_cpi_program_ids,
+            pre_accounts_derivation,
         }
     }
 
@@ -350,6 +353,7 @@ impl BundleConsumer {
                     drop_bail_out_transactions: true,
                     pre_accounts_program_ids: None,
                     pre_accounts_cpi_program_ids: self.pre_accounts_cpi_program_ids.as_deref(),
+                    pre_accounts_derivation: self.pre_accounts_derivation,
                 }
             )
         );
@@ -590,7 +594,13 @@ mod tests {
             Some(Arc::new(PrioritizationFeeCache::new(0u64))),
         );
         let consumer =
-            BundleConsumer::new(committer, TransactionRecorder::new(record_sender), None, None);
+            BundleConsumer::new(
+            committer,
+            TransactionRecorder::new(record_sender),
+            None,
+            None,
+            solana_svm::pre_accounts_derived::PreAccountsDerivationConfig::default(),
+        );
         (consumer, record_receiver, replay_vote_receiver)
     }
 
