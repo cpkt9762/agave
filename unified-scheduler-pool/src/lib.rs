@@ -288,6 +288,7 @@ where
             prioritization_fee_cache,
             None,
             None,
+            None,
             solana_svm::pre_accounts_derived::PreAccountsDerivationConfig::default(),
         )
     }
@@ -2092,6 +2093,7 @@ mod tests {
                 prioritization_fee_cache,
                 None,
                 None,
+                None,
                 solana_svm::pre_accounts_derived::PreAccountsDerivationConfig::default(),
                 pool_cleaner_interval,
                 max_pooling_duration,
@@ -2115,6 +2117,7 @@ mod tests {
                 transaction_status_sender,
                 replay_vote_sender,
                 prioritization_fee_cache,
+                None,
                 None,
                 None,
                 solana_svm::pre_accounts_derived::PreAccountsDerivationConfig::default(),
@@ -2262,6 +2265,9 @@ mod tests {
             None,
             None,
             Some(arenas),
+            None,
+            None,
+            solana_svm::pre_accounts_derived::PreAccountsDerivationConfig::default(),
         );
         let GenesisConfigInfo { genesis_config, .. } = create_genesis_config(10_000);
         let bank = Bank::new_for_tests(&genesis_config);
@@ -3103,6 +3109,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             Some(Arc::new(HashSet::from([target]))),
             solana_svm::pre_accounts_derived::PreAccountsDerivationConfig::default(),
         );
@@ -3110,7 +3117,7 @@ mod tests {
             .take_scheduler(SchedulingContext::new(bank.clone()))
             .expect("scheduler available");
         scheduler
-            .schedule_execution(RuntimeTransaction::from_transaction_for_tests(tx), 23)
+            .schedule_execution(ReplayTransaction::from(tx), 23)
             .expect("transaction scheduled");
         let bank = BankWithScheduler::new(bank, Some(scheduler));
         assert_matches!(bank.wait_for_completed_scheduler(), Some((Ok(()), _)));
@@ -3189,6 +3196,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             Some(Arc::new(HashSet::from([target]))),
             solana_svm::pre_accounts_derived::PreAccountsDerivationConfig {
                 whirlpool: true,
@@ -3199,7 +3207,7 @@ mod tests {
             .take_scheduler(SchedulingContext::new(bank.clone()))
             .expect("scheduler available");
         scheduler
-            .schedule_execution(RuntimeTransaction::from_transaction_for_tests(tx), 23)
+            .schedule_execution(ReplayTransaction::from(tx), 23)
             .expect("transaction scheduled");
         let bank = BankWithScheduler::new(bank, Some(scheduler));
         assert_matches!(bank.wait_for_completed_scheduler(), Some((Ok(()), _)));
@@ -3577,6 +3585,7 @@ mod tests {
         let bank = Bank::new_for_tests(&genesis_config);
         let (bank, _bank_forks) = setup_dummy_fork_graph(bank);
         let pool = SchedulerPool::<PooledScheduler<StallingHandler>, _>::new(
+            None,
             None,
             None,
             None,

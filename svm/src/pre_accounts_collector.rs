@@ -174,8 +174,8 @@ mod tests {
     struct Callbacks(Pubkey, AccountSharedData);
 
     impl TransactionProcessingCallback for Callbacks {
-        fn get_account_shared_data(&self, key: &Pubkey) -> Option<(AccountSharedData, u64)> {
-            (*key == self.0).then(|| (self.1.clone(), 0))
+        fn get_account_shared_data(&self, key: &Pubkey) -> Option<AccountSharedData> {
+            (*key == self.0).then(|| self.1.clone())
         }
     }
 

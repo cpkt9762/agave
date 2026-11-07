@@ -327,8 +327,8 @@ impl BundleConsumer {
             };
         };
 
-        let (load_and_execute_transactions_output, load_execute_us) =
-            measure_us!(tx_execution_guard.load_and_execute_transactions(
+        let (load_and_execute_transactions_output, load_execute_us) = measure_us!(
+            tx_execution_guard.load_and_execute_transactions(
                 batch,
                 MAX_PROCESSING_AGE,
                 &mut execute_and_commit_timings.execute_timings,
@@ -593,8 +593,7 @@ mod tests {
             replay_vote_sender,
             Some(Arc::new(PrioritizationFeeCache::new(0u64))),
         );
-        let consumer =
-            BundleConsumer::new(
+        let consumer = BundleConsumer::new(
             committer,
             TransactionRecorder::new(record_sender),
             None,

@@ -4236,6 +4236,7 @@ impl Bank {
                 .collect(),
             processed_counts: ProcessedTransactionCounts::default(),
             balance_collector: None,
+            pre_accounts_collector: None,
         }
     }
 

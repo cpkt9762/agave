@@ -197,7 +197,7 @@ pub(crate) fn append_derived_accounts(
         if !transaction.is_writable(index) {
             continue;
         }
-        let Some((account, _)) = reader.get_account_shared_data(pool) else {
+        let Some(account) = reader.get_account_shared_data(pool) else {
             continue;
         };
         let Some(keys) = derived_keys(pool, account.owner(), account.data(), config) else {
@@ -216,7 +216,6 @@ pub(crate) fn append_derived_accounts(
         for key in keys {
             let account = reader
                 .get_account_shared_data(&key)
-                .map(|(account, _)| account)
                 .filter(|account| account.lamports() != 0);
             let bytes = std::mem::size_of::<PreAccountEntry>()
                 .saturating_add(account.as_ref().map_or(0, |account| account.data().len()));

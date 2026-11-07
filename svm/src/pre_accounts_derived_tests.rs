@@ -15,12 +15,8 @@ use {
 
 struct Reader(RefCell<HashMap<Pubkey, AccountSharedData>>);
 impl TransactionProcessingCallback for Reader {
-    fn get_account_shared_data(&self, key: &Pubkey) -> Option<(AccountSharedData, u64)> {
-        self.0
-            .borrow()
-            .get(key)
-            .cloned()
-            .map(|account| (account, 0))
+    fn get_account_shared_data(&self, key: &Pubkey) -> Option<AccountSharedData> {
+        self.0.borrow().get(key).cloned()
     }
 }
 

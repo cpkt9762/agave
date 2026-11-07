@@ -483,8 +483,8 @@ impl Consumer {
             .pre_accounts_program_ids
             .as_ref()
             .map(|swap| swap.load_full());
-        let (load_and_execute_transactions_output, load_execute_us) =
-            measure_us!(tx_execution_guard.load_and_execute_transactions(
+        let (load_and_execute_transactions_output, load_execute_us) = measure_us!(
+            tx_execution_guard.load_and_execute_transactions(
                 batch,
                 bank.max_processing_age(),
                 &mut execute_and_commit_timings.execute_timings,
