@@ -20,10 +20,12 @@ agave-unstable-api = []
 
 [dependencies]
 agave-geyser-plugin-interface = { workspace = true }
+arc-swap = { workspace = true }
 json5 = { workspace = true }
 libloading = { workspace = true }
 log = { workspace = true }
 serde_json = { workspace = true }
+solana-pubkey = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]

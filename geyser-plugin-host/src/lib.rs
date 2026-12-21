@@ -15,9 +15,12 @@
 
 use {
     agave_geyser_plugin_interface::geyser_plugin_interface::GeyserPlugin,
+    arc_swap::ArcSwap,
     libloading::{Library, Symbol},
     log::*,
+    solana_pubkey::Pubkey,
     std::{
+        collections::HashSet,
         fs::File,
         io::Read,
         ops::{Deref, DerefMut},
@@ -226,6 +229,21 @@ impl GeyserPluginHost {
             }
         }
         false
+    }
+
+    /// Collect all program IDs for which any loaded plugin wants pre-execution account data.
+    pub fn pre_accounts_program_ids(&self) -> HashSet<Pubkey> {
+        self.plugins
+            .iter()
+            .flat_map(|plugin| plugin.pre_accounts_program_ids())
+            .collect()
+    }
+
+    /// Return the first dynamically-updatable pre-accounts program ID set provided by a loaded plugin.
+    pub fn pre_accounts_program_ids_shared(&self) -> Option<Arc<ArcSwap<HashSet<Pubkey>>>> {
+        self.plugins
+            .iter()
+            .find_map(|plugin| plugin.pre_accounts_program_ids_shared())
     }
 
     /// Blocks the thread and unloads a given plugin.
@@ -650,5 +668,70 @@ mod tests {
                 "unloaded"
             );
         }
+    }
+
+    #[derive(Debug)]
+    struct PreAccountsTestPlugin {
+        name: &'static str,
+        static_ids: Vec<Pubkey>,
+        shared_ids: Option<Arc<ArcSwap<HashSet<Pubkey>>>>,
+    }
+
+    impl GeyserPlugin for PreAccountsTestPlugin {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+
+        fn pre_accounts_program_ids(&self) -> Vec<Pubkey> {
+            self.static_ids.clone()
+        }
+
+        fn pre_accounts_program_ids_shared(&self) -> Option<Arc<ArcSwap<HashSet<Pubkey>>>> {
+            self.shared_ids.clone()
+        }
+    }
+
+    fn loaded_pre_accounts(plugin: PreAccountsTestPlugin) -> LoadedGeyserPlugin {
+        #[cfg(unix)]
+        let library = libloading::os::unix::Library::this();
+        #[cfg(windows)]
+        let library = libloading::os::windows::Library::this().unwrap();
+        // SAFETY: This plugin is defined in the current executable and starts no background work.
+        unsafe { LoadedGeyserPlugin::new(Library::from(library), Box::new(plugin), None) }
+    }
+
+    #[test]
+    fn test_pre_accounts_capability_aggregation() {
+        let p1 = Pubkey::new_from_array([1u8; 32]);
+        let p2 = Pubkey::new_from_array([2u8; 32]);
+        let p3 = Pubkey::new_from_array([3u8; 32]);
+
+        let empty_host = GeyserPluginHost::default();
+        assert!(empty_host.pre_accounts_program_ids().is_empty());
+        assert!(empty_host.pre_accounts_program_ids_shared().is_none());
+
+        let shared = Arc::new(ArcSwap::from_pointee(HashSet::from([p3])));
+        let mut host = GeyserPluginHost::default();
+        host.push_plugin(loaded_pre_accounts(PreAccountsTestPlugin {
+            name: "static-only",
+            static_ids: vec![p1, p2],
+            shared_ids: None,
+        }));
+        host.push_plugin(loaded_pre_accounts(PreAccountsTestPlugin {
+            name: "dynamic",
+            static_ids: vec![p2],
+            shared_ids: Some(Arc::clone(&shared)),
+        }));
+
+        let aggregated = host.pre_accounts_program_ids();
+        assert_eq!(aggregated, HashSet::from([p1, p2]));
+
+        let resolved_shared = host
+            .pre_accounts_program_ids_shared()
+            .expect("shared pre_accounts program ids must be returned");
+        assert!(resolved_shared.load().contains(&p3));
+        shared.store(Arc::new(HashSet::from([p1, p3])));
+        assert!(resolved_shared.load().contains(&p1));
+        assert!(resolved_shared.load().contains(&p3));
     }
 }
