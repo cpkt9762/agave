@@ -259,6 +259,7 @@ impl BundleStage {
         transaction_status_sender: Option<TransactionStatusSender>,
         replay_vote_sender: ReplayVoteSender,
         log_messages_bytes_limit: Option<usize>,
+        pre_accounts_program_ids: Option<Arc<ArcSwap<std::collections::HashSet<Pubkey>>>>,
         exit: Arc<AtomicBool>,
         tip_manager: TipManager,
         bundle_account_locker: BundleAccountLocker,
@@ -278,7 +279,8 @@ impl BundleStage {
             alpenglow_slot_clock,
         );
 
-        let consumer = Consumer::new(committer, transaction_recorder, log_messages_bytes_limit);
+        let consumer = Consumer::new(committer, transaction_recorder, log_messages_bytes_limit)
+            .with_pre_accounts_program_ids(pre_accounts_program_ids);
 
         let block_builder_fee_info = block_builder_fee_info.clone();
         let cluster_info = cluster_info.clone();
@@ -966,7 +968,7 @@ mod tests {
 
         let init_txs = tip_manager.get_initialize_tip_programs_bundle(bank, leader_keypair);
         let batch = bank.prepare_sanitized_batch(&init_txs);
-        let (results, _) = bank.load_execute_and_commit_transactions(
+        let (results, ..) = bank.load_execute_and_commit_transactions(
             &batch,
             ExecutionRecordingConfig::new_single_setting(true),
             &mut ExecuteTimings::default(),
@@ -1320,6 +1322,7 @@ mod tests {
             verified_bundle_receiver,
             None,
             replay_vote_sender,
+            None,
             None,
             exit.clone(),
             jito_tip_manager(

@@ -752,4 +752,71 @@ mod tests {
         assert!(record_receiver.try_recv().is_err());
         assert_eq!(bank.read_cost_tracker().unwrap().block_cost(), 0);
     }
+
+    #[test]
+    fn test_bundle_consumer_pre_accounts_sequential_and_all_or_nothing() {
+        let (_genesis_config, mint_keypair, bank, _bank_forks) = test_bank();
+        let (record_sender, mut record_receiver) = record_channels(false);
+        record_receiver.restart(bank.bank_id());
+        let (replay_vote_sender, _replay_vote_receiver) = unbounded();
+        let (status_sender, status_receiver) = unbounded();
+        let committer = Committer::new(
+            Some(solana_runtime::transaction_execution::TransactionStatusSender {
+                sender: status_sender,
+                dependency_tracker: None,
+            }),
+            replay_vote_sender,
+            Some(Arc::new(PrioritizationFeeCache::new(0u64))),
+        );
+        let program_ids = Arc::new(arc_swap::ArcSwap::from_pointee(
+            std::collections::HashSet::from([solana_sdk_ids::system_program::id()]),
+        ));
+        let consumer = Consumer::new(committer, TransactionRecorder::new(record_sender), None)
+            .with_pre_accounts_program_ids(Some(program_ids));
+
+        let recipient = Pubkey::new_unique();
+        // Successful 2-tx bundle: tx1 must see post-tx0 recipient balance in pre_accounts.
+        let ok_bundle = sanitize_transactions(vec![
+            transfer(&mint_keypair, &recipient, 100, bank.last_blockhash()),
+            transfer(&mint_keypair, &recipient, 250, bank.last_blockhash()),
+        ]);
+        let (results, throttled) = process_bundle(&consumer, &bank, &ok_bundle);
+        assert_eq!(throttled, 0);
+        assert!(
+            results
+                .iter()
+                .all(|res| matches!(res, CommitTransactionDetails::Committed { result: Ok(()), .. }))
+        );
+        let solana_runtime::transaction_execution::TransactionStatusMessage::Batch((batch, _)) =
+            status_receiver
+                .try_recv()
+                .expect("committed bundle must emit status batch")
+        else {
+            panic!("expected TransactionStatusMessage::Batch");
+        };
+        assert_eq!(batch.pre_accounts.len(), 2);
+        assert!(
+            !batch.pre_accounts[0]
+                .iter()
+                .any(|entry| entry.pubkey == recipient)
+        );
+        let tx1_recipient = batch.pre_accounts[1]
+            .iter()
+            .find(|entry| entry.pubkey == recipient)
+            .expect("second tx in bundle must observe first tx's updated state");
+        assert_eq!(tx1_recipient.lamports, 100);
+
+        // Failing all-or-nothing bundle: nothing committed and no status batch emitted.
+        let fail_bundle = sanitize_transactions(vec![
+            transfer(&mint_keypair, &recipient, 50, bank.last_blockhash()),
+            transfer(&mint_keypair, &recipient, u64::MAX / 2, bank.last_blockhash()),
+        ]);
+        let (fail_results, _) = process_bundle(&consumer, &bank, &fail_bundle);
+        assert!(
+            fail_results
+                .iter()
+                .all(|res| matches!(res, CommitTransactionDetails::NotCommitted(_)))
+        );
+        assert!(status_receiver.try_recv().is_err());
+    }
 }

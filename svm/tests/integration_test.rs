@@ -61,7 +61,12 @@ use {
     solana_transaction::{Transaction, sanitized::SanitizedTransaction},
     solana_transaction_context::transaction::TransactionReturnData,
     solana_transaction_error::TransactionError,
-    std::{collections::HashMap, num::NonZeroU32, slice, sync::atomic::Ordering},
+    std::{
+        collections::{HashMap, HashSet},
+        num::NonZeroU32,
+        slice,
+        sync::atomic::Ordering,
+    },
     test_case::{test_case, test_matrix},
 };
 
@@ -159,6 +164,7 @@ impl SvmTestEnvironment<'_> {
                 enable_return_data_recording: true,
                 enable_cpi_recording: false,
                 enable_transaction_balance_recording: false,
+                enable_pre_accounts_recording: false,
             },
             drop_on_failure: test_entry.drop_on_failure,
             all_or_nothing: test_entry.all_or_nothing,
@@ -3935,4 +3941,90 @@ mod balance_collector {
             }
         }
     }
+}
+
+#[test]
+fn test_pre_accounts_sequential_batch_and_all_or_nothing_abort() {
+    let mut test_entry = SvmTestEntry::default();
+    let sender = Keypair::new();
+    let receiver = Pubkey::new_unique();
+    let initial_sender = 10_000_000;
+    let initial_receiver = 1_000_000;
+    let mut sender_acct = AccountSharedData::new(initial_sender, 0, &system_program::id());
+    sender_acct.set_rent_epoch(u64::MAX);
+    let mut receiver_acct = AccountSharedData::new(initial_receiver, 0, &system_program::id());
+    receiver_acct.set_rent_epoch(u64::MAX);
+    test_entry.add_initial_account(sender.pubkey(), &sender_acct);
+    test_entry.add_initial_account(receiver, &receiver_acct);
+
+    let transfer1 = 100_000;
+    let transfer2 = 250_000;
+    test_entry.push_transaction(system_transaction::transfer(
+        &sender,
+        &receiver,
+        transfer1,
+        LAST_BLOCKHASH,
+    ));
+    test_entry.push_transaction(system_transaction::transfer(
+        &sender,
+        &receiver,
+        transfer2,
+        LAST_BLOCKHASH,
+    ));
+    test_entry.decrease_expected_lamports(
+        &sender.pubkey(),
+        transfer1 + transfer2 + 2 * LAMPORTS_PER_SIGNATURE,
+    );
+    test_entry.increase_expected_lamports(&receiver, transfer1 + transfer2);
+
+    let program_ids = HashSet::from([system_program::id()]);
+    let mut env = SvmTestEnvironment::create(test_entry);
+    env.processing_config
+        .recording_config
+        .enable_pre_accounts_recording = true;
+    env.processing_config.pre_accounts_program_ids = Some(&program_ids);
+    let output = env.execute();
+
+    let pre_accounts = output
+        .pre_accounts_collector
+        .expect("pre_accounts_collector must be present")
+        .into_vecs();
+    assert_eq!(pre_accounts.len(), 2);
+
+    let tx0_receiver = pre_accounts[0]
+        .iter()
+        .find(|e| e.pubkey == receiver)
+        .expect("tx0 must capture receiver pre-state");
+    assert_eq!(tx0_receiver.lamports, initial_receiver);
+
+    // tx1 must observe the updated receiver state after tx0 executed in the same batch.
+    let tx1_receiver = pre_accounts[1]
+        .iter()
+        .find(|e| e.pubkey == receiver)
+        .expect("tx1 must capture post-tx0 receiver pre-state");
+    assert_eq!(tx1_receiver.lamports, initial_receiver + transfer1);
+
+    // Verify all_or_nothing + drop_on_failure aborts batch and drops pre_accounts_collector.
+    let mut abort_entry = SvmTestEntry::default();
+    abort_entry.drop_on_failure = true;
+    abort_entry.all_or_nothing = true;
+    abort_entry.add_initial_account(sender.pubkey(), &sender_acct);
+    abort_entry.add_initial_account(receiver, &receiver_acct);
+    abort_entry.push_transaction_with_status(
+        system_transaction::transfer(&sender, &receiver, transfer1, LAST_BLOCKHASH),
+        ExecutionStatus::Discarded,
+    );
+    abort_entry.push_transaction_with_status(
+        system_transaction::transfer(&sender, &receiver, initial_sender * 10, LAST_BLOCKHASH),
+        ExecutionStatus::Discarded,
+    );
+
+    let mut abort_env = SvmTestEnvironment::create(abort_entry);
+    abort_env
+        .processing_config
+        .recording_config
+        .enable_pre_accounts_recording = true;
+    abort_env.processing_config.pre_accounts_program_ids = Some(&program_ids);
+    let abort_output = abort_env.execute();
+    assert!(abort_output.pre_accounts_collector.is_none());
 }

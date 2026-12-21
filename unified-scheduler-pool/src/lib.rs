@@ -22,6 +22,7 @@ use {
     agave_wake_channel::{
         Sender as WakeSender, SharedEventReceiver as WakeReceiver, TryRecvError, WakeEvent,
     },
+    arc_swap::ArcSwap,
     crossbeam_channel::{self, RecvError, RecvTimeoutError, SendError, Sender},
     crossbeam_queue::SegQueue,
     crossbeam_utils::CachePadded,
@@ -54,6 +55,7 @@ use {
     static_assertions::const_assert_eq,
     std::{
         assert_matches,
+        collections::HashSet,
         fmt::Debug,
         marker::PhantomData,
         mem,
@@ -145,6 +147,7 @@ pub struct HandlerContext {
     transaction_status_sender: Option<TransactionStatusSender>,
     replay_vote_sender: Option<ReplayVoteSender>,
     prioritization_fee_cache: Option<Arc<PrioritizationFeeCache>>,
+    pre_accounts_program_ids: Option<Arc<ArcSwap<HashSet<Pubkey>>>>,
 }
 
 impl HandlerContext {
@@ -168,6 +171,7 @@ struct CommonHandlerContext {
     transaction_status_sender: Option<TransactionStatusSender>,
     replay_vote_sender: Option<ReplayVoteSender>,
     prioritization_fee_cache: Option<Arc<PrioritizationFeeCache>>,
+    pre_accounts_program_ids: Option<Arc<ArcSwap<HashSet<Pubkey>>>>,
 }
 
 impl CommonHandlerContext {
@@ -177,6 +181,7 @@ impl CommonHandlerContext {
             transaction_status_sender,
             replay_vote_sender,
             prioritization_fee_cache,
+            pre_accounts_program_ids,
         } = self;
 
         HandlerContext {
@@ -185,6 +190,7 @@ impl CommonHandlerContext {
             transaction_status_sender,
             replay_vote_sender,
             prioritization_fee_cache,
+            pre_accounts_program_ids,
         }
     }
 }
@@ -218,6 +224,7 @@ where
     S: SpawnableScheduler<TH>,
     TH: TaskHandler,
 {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         block_verification_handler_count: CountOrDefault,
         log_messages_bytes_limit: Option<usize>,
@@ -225,6 +232,7 @@ where
         replay_vote_sender: Option<ReplayVoteSender>,
         prioritization_fee_cache: Option<Arc<PrioritizationFeeCache>>,
         handler_thread_arenas: Option<Arc<ArenaGroup>>,
+        pre_accounts_program_ids: Option<Arc<ArcSwap<HashSet<Pubkey>>>>,
     ) -> Arc<Self> {
         Self::do_new(
             block_verification_handler_count,
@@ -233,6 +241,7 @@ where
             replay_vote_sender,
             prioritization_fee_cache,
             handler_thread_arenas,
+            pre_accounts_program_ids,
             DEFAULT_POOL_CLEANER_INTERVAL,
             DEFAULT_MAX_POOLING_DURATION,
             DEFAULT_MAX_USAGE_QUEUE_COUNT,
@@ -255,6 +264,7 @@ where
             replay_vote_sender,
             prioritization_fee_cache,
             None,
+            None,
         )
     }
 
@@ -266,6 +276,7 @@ where
         replay_vote_sender: Option<ReplayVoteSender>,
         prioritization_fee_cache: Option<Arc<PrioritizationFeeCache>>,
         handler_thread_arenas: Option<Arc<ArenaGroup>>,
+        pre_accounts_program_ids: Option<Arc<ArcSwap<HashSet<Pubkey>>>>,
         pool_cleaner_interval: Duration,
         max_pooling_duration: Duration,
         max_usage_queue_count: usize,
@@ -434,6 +445,7 @@ where
                 transaction_status_sender,
                 replay_vote_sender,
                 prioritization_fee_cache,
+                pre_accounts_program_ids,
             },
             block_verification_handler_count,
             handler_thread_arenas,
@@ -655,6 +667,10 @@ impl TaskHandler for DefaultTaskHandler {
             transaction_indexes,
         };
 
+        let pre_accounts_guard = handler_context
+            .pre_accounts_program_ids
+            .as_ref()
+            .map(|program_ids| program_ids.load_full());
         let result = execute_batch(
             &batch_with_indexes,
             bank,
@@ -666,6 +682,7 @@ impl TaskHandler for DefaultTaskHandler {
             },
             timings,
             handler_context.log_messages_bytes_limit,
+            pre_accounts_guard.as_deref(),
             handler_context.prioritization_fee_cache.as_deref(),
         )
         .map(|tx_costs| tx_costs[0].tracked_cost());
@@ -2273,6 +2290,7 @@ mod tests {
                 replay_vote_sender,
                 prioritization_fee_cache,
                 None,
+                None,
                 pool_cleaner_interval,
                 max_pooling_duration,
                 max_usage_queue_count,
@@ -2295,6 +2313,7 @@ mod tests {
                 transaction_status_sender,
                 replay_vote_sender,
                 prioritization_fee_cache,
+                None,
                 None,
             )
         }
@@ -2475,6 +2494,7 @@ mod tests {
             None,
             None,
             Some(Arc::new(arenas)),
+            None,
         );
         let GenesisConfigInfo { genesis_config, .. } = create_genesis_config(10_000);
         let bank = Bank::new_for_tests(&genesis_config);
@@ -3752,7 +3772,7 @@ mod tests {
         let bank = Bank::new_for_tests(&genesis_config);
         let (bank, _bank_forks) = setup_dummy_fork_graph(bank);
         let pool = SchedulerPool::<PooledScheduler<StallingHandler>, _>::new(
-            None, None, None, None, None, None,
+            None, None, None, None, None, None, None,
         );
 
         // This variable tracks the cumulative count of transactions since genesis, which is
@@ -4106,6 +4126,87 @@ mod tests {
         assert_eq!(
             DefaultSchedulerPool::calculate_default_handler_count(None),
             4
+        );
+    }
+
+    #[test]
+    fn test_scheduler_forwards_dynamic_pre_accounts_program_ids() {
+        use solana_keypair::Signer;
+
+        let GenesisConfigInfo {
+            genesis_config,
+            mint_keypair,
+            ..
+        } = create_genesis_config(10_000);
+        let bank = Bank::new_for_tests(&genesis_config);
+        let (bank, _bank_forks) = setup_dummy_fork_graph(bank);
+
+        let receiver1 = Pubkey::new_unique();
+        let receiver2 = Pubkey::new_unique();
+        let tx1 = system_transaction::transfer(&mint_keypair, &receiver1, 10, genesis_config.hash());
+        let tx2 = system_transaction::transfer(&mint_keypair, &receiver2, 20, genesis_config.hash());
+        let system_program_id =
+            tx2.message.account_keys[usize::from(tx2.message.instructions[0].program_id_index)];
+
+        let dynamic_program_ids = Arc::new(ArcSwap::from_pointee(HashSet::new()));
+        let (sender, receiver) = crossbeam_channel::unbounded();
+        let pool = DefaultSchedulerPool::new(
+            Some(1),
+            None,
+            Some(TransactionStatusSender {
+                sender,
+                dependency_tracker: None,
+            }),
+            None,
+            None,
+            None,
+            Some(Arc::clone(&dynamic_program_ids)),
+        );
+
+        // First tx runs while dynamic program_ids set is empty -> no pre-accounts captured.
+        let scheduler = pool
+            .take_scheduler(SchedulingContext::new(bank.clone()))
+            .expect("scheduler available");
+        scheduler
+            .schedule_execution(ReplayTransaction::from(tx1), 10)
+            .expect("tx1 scheduled");
+        let bank1 = BankWithScheduler::new(bank.clone(), Some(scheduler));
+        assert_matches!(bank1.wait_for_completed_scheduler(), Some((Ok(()), _)));
+        let solana_runtime::transaction_execution::TransactionStatusMessage::Batch((batch1, _)) =
+            receiver
+                .recv_timeout(Duration::from_secs(5))
+                .expect("batch1 emitted")
+        else {
+            panic!("expected transaction status batch");
+        };
+        assert_eq!(batch1.transaction_indexes, vec![10]);
+        assert_eq!(batch1.pre_accounts.len(), 1);
+        assert!(batch1.pre_accounts[0].is_empty());
+
+        // Dynamically enable system_program via ArcSwap and verify next tx captures pre-accounts.
+        dynamic_program_ids.store(Arc::new(HashSet::from([system_program_id])));
+        let scheduler = pool
+            .take_scheduler(SchedulingContext::new(bank.clone()))
+            .expect("scheduler available");
+        scheduler
+            .schedule_execution(ReplayTransaction::from(tx2), 11)
+            .expect("tx2 scheduled");
+        let bank2 = BankWithScheduler::new(bank.clone(), Some(scheduler));
+        assert_matches!(bank2.wait_for_completed_scheduler(), Some((Ok(()), _)));
+        let solana_runtime::transaction_execution::TransactionStatusMessage::Batch((batch2, _)) =
+            receiver
+                .recv_timeout(Duration::from_secs(5))
+                .expect("batch2 emitted")
+        else {
+            panic!("expected transaction status batch");
+        };
+        assert_eq!(batch2.transaction_indexes, vec![11]);
+        assert_eq!(batch2.pre_accounts.len(), 1);
+        assert!(
+            batch2.pre_accounts[0]
+                .iter()
+                .any(|entry| entry.pubkey == mint_keypair.pubkey()),
+            "payer pre-account must be captured after dynamic ArcSwap update"
         );
     }
 }
