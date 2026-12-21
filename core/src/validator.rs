@@ -908,8 +908,7 @@ impl Validator {
         let pre_accounts_derivation = config.pre_accounts_derivation;
         info!("Geyser derived pre-accounts configuration: {pre_accounts_derivation:?}");
         info!(
-            "Geyser pre-accounts selection: top-level registry OR CPI account-key whitelist; CPI program IDs: {:?}",
-            pre_accounts_cpi_program_ids,
+            "Geyser pre-accounts selection: top-level registry OR CPI account-key whitelist; CPI program IDs: {pre_accounts_cpi_program_ids:?}"
         );
         let pre_accounts_program_ids = geyser_plugin_service.as_ref().and_then(|service| {
             if let Some(shared) = service.get_pre_accounts_program_ids_shared() {
@@ -2590,7 +2589,7 @@ fn initialize_event_system(
     Ok(event_system)
 }
 
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn load_blockstore(
     config: &ValidatorConfig,
     ledger_path: &Path,

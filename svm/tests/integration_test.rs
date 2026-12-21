@@ -4008,9 +4008,11 @@ fn test_pre_accounts_sequential_batch_and_all_or_nothing_abort() {
     assert_eq!(tx1_receiver.lamports, initial_receiver + transfer1);
 
     // Verify all_or_nothing + drop_on_failure aborts batch and drops pre_accounts_collector.
-    let mut abort_entry = SvmTestEntry::default();
-    abort_entry.drop_on_failure = true;
-    abort_entry.all_or_nothing = true;
+    let mut abort_entry = SvmTestEntry {
+        drop_on_failure: true,
+        all_or_nothing: true,
+        ..SvmTestEntry::default()
+    };
     abort_entry.add_initial_account(sender.pubkey(), &sender_acct);
     abort_entry.add_initial_account(receiver, &receiver_acct);
     abort_entry.push_transaction_with_status(

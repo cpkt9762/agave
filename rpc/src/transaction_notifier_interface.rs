@@ -6,6 +6,7 @@ use {
 };
 
 pub trait TransactionNotifier {
+    #[allow(clippy::too_many_arguments)]
     fn notify_transaction(
         &self,
         slot: Slot,
