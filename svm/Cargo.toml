@@ -66,6 +66,7 @@ svm-internal = ["dep:qualifier_attr"]
 
 [dependencies]
 agave-feature-set = { workspace = true, optional = true }
+agave-geyser-plugin-interface = { workspace = true }
 agave-precompiles = { workspace = true, optional = true }
 ahash = { workspace = true }
 log = { workspace = true }

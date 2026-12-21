@@ -16,9 +16,11 @@ use {
         transaction_cost::{TrackedCost, TransactionCost},
     },
     solana_measure::measure::Measure,
+    solana_pubkey::Pubkey,
     solana_runtime_transaction::transaction_with_meta::{TransactionWithMeta, writable_accounts},
     solana_signature::Signature,
     solana_svm::{
+        pre_accounts_collector::{PreAccountEntry, PreAccountsCollector},
         transaction_commit_result::{
             TransactionCommitResult, TransactionCommitResultExtensions as _,
         },
@@ -28,7 +30,7 @@ use {
     solana_transaction::{sanitized::SanitizedTransaction, versioned::VersionedTransaction},
     solana_transaction_error::TransactionResult,
     solana_transaction_status::token_balances::TransactionTokenBalancesSet,
-    std::{borrow::Cow, sync::Arc, time::Instant},
+    std::{borrow::Cow, collections::HashSet, sync::Arc, time::Instant},
     thiserror::Error,
 };
 
@@ -44,6 +46,7 @@ pub struct TransactionStatusBatch {
     pub token_balances: TransactionTokenBalancesSet,
     pub costs: Vec<Option<u64>>,
     pub transaction_indexes: Vec<usize>,
+    pub pre_accounts: Vec<Vec<PreAccountEntry>>,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -111,6 +114,7 @@ pub fn execute_batch<'a>(
     replay_vote_send_type: ReplayVoteSendType,
     timings: &'a mut ExecuteTimings,
     log_messages_bytes_limit: Option<usize>,
+    pre_accounts_program_ids: Option<&'a HashSet<Pubkey>>,
     prioritization_fee_cache: Option<&'a PrioritizationFeeCache>,
 ) -> TransactionResult<Vec<TransactionCost>> {
     let TransactionBatchWithIndexes {
@@ -125,13 +129,23 @@ pub fn execute_batch<'a>(
         get_first_error(batch, processing_results)
     };
 
-    let (commit_results, balance_collector) = batch
+    let execution_recording_config = ExecutionRecordingConfig {
+        enable_cpi_recording: transaction_status_sender.is_some(),
+        enable_log_recording: transaction_status_sender.is_some(),
+        enable_return_data_recording: transaction_status_sender.is_some(),
+        enable_transaction_balance_recording: transaction_status_sender.is_some(),
+        enable_pre_accounts_recording: transaction_status_sender.is_some()
+            && pre_accounts_program_ids.is_some_and(|ids| !ids.is_empty()),
+    };
+
+    let (commit_results, balance_collector, pre_accounts_collector) = batch
         .bank()
-        .load_execute_and_commit_transactions_with_pre_commit_callback(
+        .load_execute_and_commit_transactions_with_pre_commit_callback_and_pre_accounts(
             batch,
-            ExecutionRecordingConfig::new_single_setting(transaction_status_sender.is_some()),
+            execution_recording_config,
             timings,
             log_messages_bytes_limit,
+            pre_accounts_program_ids,
             pre_commit_callback,
         )?;
 
@@ -176,6 +190,13 @@ pub fn execute_batch<'a>(
 
         let (balances, token_balances) =
             compile_collected_balances(balance_collector.unwrap_or_default());
+        let mut pre_accounts = compile_pre_accounts(pre_accounts_collector);
+        // Ensure pre_accounts length matches transactions length so izip! in
+        // TransactionStatusService never truncates notifications when pre-accounts
+        // capture is disabled.
+        if pre_accounts.len() != transactions.len() {
+            pre_accounts.resize_with(transactions.len(), Vec::new);
+        }
 
         let tx_cost_sums = tx_costs.iter().map(|tx_cost| Some(tx_cost.sum())).collect();
 
@@ -188,10 +209,19 @@ pub fn execute_batch<'a>(
             token_balances,
             tx_cost_sums,
             transaction_indexes.into_owned(),
+            pre_accounts,
         );
     }
 
     Ok(tx_costs)
+}
+
+fn compile_pre_accounts(
+    pre_accounts_collector: Option<PreAccountsCollector>,
+) -> Vec<Vec<PreAccountEntry>> {
+    pre_accounts_collector
+        .map(|collector| collector.into_vecs())
+        .unwrap_or_default()
 }
 
 pub fn check_block_cost_limits(
@@ -281,6 +311,7 @@ impl TransactionStatusSender {
         token_balances: TransactionTokenBalancesSet,
         costs: Vec<Option<u64>>,
         transaction_indexes: Vec<usize>,
+        pre_accounts: Vec<Vec<PreAccountEntry>>,
     ) {
         let work_sequence = self
             .dependency_tracker
@@ -297,6 +328,7 @@ impl TransactionStatusSender {
                 token_balances,
                 costs,
                 transaction_indexes,
+                pre_accounts,
             },
             work_sequence,
         ))) {
@@ -463,7 +495,7 @@ mod tests {
         );
         let txs = vec![already_processed_tx, invalid_blockhash_tx];
         let batch = bank.prepare_batch_for_tests(txs);
-        let (commit_results, _) = bank.load_execute_and_commit_transactions(
+        let (commit_results, ..) = bank.load_execute_and_commit_transactions(
             &batch,
             ExecutionRecordingConfig::new_single_setting(false),
             &mut ExecuteTimings::default(),
@@ -553,6 +585,7 @@ mod tests {
             &mut timing,
             None,
             None,
+            None,
         );
 
         if expected_tx_result.is_ok() {
@@ -607,7 +640,7 @@ mod tests {
             &bank.feature_set,
         );
 
-        let (commit_results, _) = bank.load_execute_and_commit_transactions(
+        let (commit_results, ..) = bank.load_execute_and_commit_transactions(
             &batch,
             ExecutionRecordingConfig::new_single_setting(false),
             &mut ExecuteTimings::default(),
@@ -637,7 +670,7 @@ mod tests {
 
         drop(batch);
 
-        let (commit_results, _) = bank.load_execute_and_commit_transactions(
+        let (commit_results, ..) = bank.load_execute_and_commit_transactions(
             &bank.prepare_batch_for_tests(vec![tx]),
             ExecutionRecordingConfig::new_single_setting(false),
             &mut ExecuteTimings::default(),

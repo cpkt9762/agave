@@ -277,6 +277,7 @@ impl TransactionStatusService {
                     token_balances,
                     costs,
                     transaction_indexes,
+                    pre_accounts,
                 },
                 work_id,
             )) => {
@@ -295,6 +296,7 @@ impl TransactionStatusService {
                     post_token_balances,
                     cost,
                     transaction_index,
+                    pre_accounts_data,
                 ) in izip!(
                     transactions,
                     commit_results,
@@ -304,6 +306,7 @@ impl TransactionStatusService {
                     token_balances.post_token_balances,
                     costs,
                     transaction_indexes,
+                    pre_accounts,
                 ) {
                     let Ok(committed_tx) = commit_result else {
                         continue;
@@ -358,6 +361,7 @@ impl TransactionStatusService {
                             is_vote,
                             &transaction_status_meta,
                             &transaction,
+                            &pre_accounts_data,
                         );
                     }
 
@@ -562,7 +566,10 @@ pub(crate) mod tests {
         },
         solana_signature::Signature,
         solana_signer::Signer,
-        solana_svm::transaction_execution_result::TransactionLoadedAccountsStats,
+        solana_svm::{
+            pre_accounts_collector::PreAccountEntry,
+            transaction_execution_result::TransactionLoadedAccountsStats,
+        },
         solana_system_transaction as system_transaction,
         solana_transaction::{
             Transaction,
@@ -587,6 +594,7 @@ pub(crate) mod tests {
     struct TestNotification {
         _meta: TransactionStatusMeta,
         transaction: VersionedTransaction,
+        pre_accounts: Vec<PreAccountEntry>,
     }
 
     struct TestTransactionNotifier {
@@ -612,6 +620,7 @@ pub(crate) mod tests {
             _is_vote: bool,
             transaction_status_meta: &TransactionStatusMeta,
             transaction: &VersionedTransaction,
+            pre_accounts_data: &[PreAccountEntry],
         ) {
             self.notifications.insert(
                 TestNotifierKey {
@@ -623,6 +632,7 @@ pub(crate) mod tests {
                 TestNotification {
                     _meta: transaction_status_meta.clone(),
                     transaction: transaction.clone(),
+                    pre_accounts: pre_accounts_data.to_vec(),
                 },
             );
         }
@@ -758,6 +768,14 @@ pub(crate) mod tests {
         let bank_id = bank.bank_id();
         let message_hash = *transaction.message_hash();
         let transaction_index: usize = bank.transaction_count().try_into().unwrap();
+        let expected_pre_account = PreAccountEntry {
+            pubkey: Pubkey::new_unique(),
+            owner: Pubkey::new_unique(),
+            lamports: 777,
+            data: vec![1, 2, 3, 4],
+            executable: false,
+            rent_epoch: 12,
+        };
         let transaction_status_batch = TransactionStatusBatch {
             slot,
             bank_id,
@@ -767,6 +785,7 @@ pub(crate) mod tests {
             token_balances,
             costs: vec![Some(123)],
             transaction_indexes: vec![transaction_index],
+            pre_accounts: vec![vec![expected_pre_account.clone()]],
         };
 
         let test_notifier = Arc::new(TestTransactionNotifier::new());
@@ -807,6 +826,7 @@ pub(crate) mod tests {
             expected_transaction.signature(),
             result.transaction.signatures.first().unwrap()
         );
+        assert_eq!(result.pre_accounts, vec![expected_pre_account]);
     }
 
     #[test]
@@ -880,6 +900,7 @@ pub(crate) mod tests {
             token_balances,
             costs: vec![Some(123), Some(456)],
             transaction_indexes: vec![transaction_index1, transaction_index2],
+            pre_accounts: vec![vec![], vec![]],
         };
 
         let test_notifier = Arc::new(TestTransactionNotifier::new());

@@ -2,7 +2,9 @@
 use {
     agave_geyser_plugin_host::GeyserPluginHost,
     agave_geyser_plugin_interface::{
-        geyser_plugin_interface::{ReplicaTransactionInfoV4, ReplicaTransactionInfoVersions},
+        geyser_plugin_interface::{
+            PreAccountEntry, ReplicaTransactionInfoV5, ReplicaTransactionInfoVersions,
+        },
         transaction_status_meta as mirror,
     },
     arc_swap::ArcSwap,
@@ -41,6 +43,7 @@ impl TransactionNotifier for TransactionNotifierImpl {
         is_vote: bool,
         transaction_status_meta: &TransactionStatusMeta,
         transaction: &VersionedTransaction,
+        pre_accounts_data: &[PreAccountEntry],
     ) {
         let plugin_manager = self.plugin_manager.load();
 
@@ -154,13 +157,14 @@ impl TransactionNotifier for TransactionNotifierImpl {
             cost_units: *cost_units,
         };
 
-        let transaction_log_info = ReplicaTransactionInfoV4 {
+        let transaction_log_info = ReplicaTransactionInfoV5 {
             index,
             message_hash,
             signature,
             is_vote,
             transaction,
             transaction_status_meta: &transaction_status_meta,
+            pre_accounts_data,
         };
 
         for plugin in plugin_manager.plugins() {
@@ -168,7 +172,7 @@ impl TransactionNotifier for TransactionNotifierImpl {
                 continue;
             }
             match plugin.notify_transaction_for_bank(
-                ReplicaTransactionInfoVersions::V0_0_4(&transaction_log_info),
+                ReplicaTransactionInfoVersions::V0_0_5(&transaction_log_info),
                 slot,
                 bank_id.into(),
             ) {
@@ -350,7 +354,9 @@ mod tests {
             slot: Slot,
             bank_id: u64,
         ) -> Result<()> {
-            let ReplicaTransactionInfoVersions::V0_0_4(info) = transaction_info;
+            let ReplicaTransactionInfoVersions::V0_0_5(info) = transaction_info else {
+                panic!("expected V0_0_5 transaction info");
+            };
             self.captured.lock().unwrap().push(format!(
                 "{:?}",
                 (
@@ -358,7 +364,8 @@ mod tests {
                     bank_id,
                     info.index,
                     info.is_vote,
-                    info.transaction_status_meta
+                    info.transaction_status_meta,
+                    info.pre_accounts_data,
                 )
             ));
             Ok(())
@@ -445,6 +452,15 @@ mod tests {
         };
         let transaction = VersionedTransaction::default();
 
+        let pre_accounts = vec![PreAccountEntry {
+            pubkey: Pubkey::new_unique(),
+            owner: Pubkey::new_unique(),
+            lamports: 1234,
+            data: vec![5, 6, 7],
+            executable: false,
+            rent_epoch: 9,
+        }];
+
         notifier.notify_transaction(
             42,
             BankId::new(9),
@@ -454,6 +470,7 @@ mod tests {
             false,
             &meta,
             &transaction,
+            &pre_accounts,
         );
 
         // Build the expected mirror view the same way the conversion does.
@@ -509,7 +526,17 @@ mod tests {
             compute_units_consumed: Some(42),
             cost_units: Some(7),
         };
-        let expected = format!("{:?}", (42u64, 9u64, 3usize, false, &expected_meta));
+        let expected = format!(
+            "{:?}",
+            (
+                42u64,
+                9u64,
+                3usize,
+                false,
+                &expected_meta,
+                pre_accounts.as_slice()
+            )
+        );
 
         assert_eq!(*captured.lock().unwrap(), vec![expected]);
         assert!(ignored.lock().unwrap().is_empty());
@@ -543,6 +570,7 @@ mod tests {
             true,
             &ok_meta,
             &transaction,
+            &[],
         );
         let expected_ok_meta = mirror::TransactionStatusMeta {
             status: Ok(()),
@@ -559,7 +587,18 @@ mod tests {
             compute_units_consumed: None,
             cost_units: None,
         };
-        let expected_ok = format!("{:?}", (43u64, 9u64, 0usize, true, &expected_ok_meta));
+        let empty_pre_accounts: &[PreAccountEntry] = &[];
+        let expected_ok = format!(
+            "{:?}",
+            (
+                43u64,
+                9u64,
+                0usize,
+                true,
+                &expected_ok_meta,
+                empty_pre_accounts
+            )
+        );
         assert_eq!(*captured.lock().unwrap(), vec![expected_ok]);
     }
 }

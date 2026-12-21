@@ -9209,6 +9209,7 @@ dependencies = [
  "agave-votor-messages",
  "agave-worker-pool",
  "anyhow",
+ "arc-swap",
  "bitflags 2.13.2",
  "bs58",
  "bytes",
@@ -11135,6 +11136,7 @@ name = "solana-svm"
 version = "4.5.1"
 dependencies = [
  "agave-feature-set",
+ "agave-geyser-plugin-interface",
  "agave-precompiles",
  "ahash 0.8.12",
  "env_logger",
@@ -11882,6 +11884,7 @@ dependencies = [
  "agave-jemalloc",
  "agave-logger",
  "agave-wake-channel",
+ "arc-swap",
  "crossbeam-channel",
  "crossbeam-queue",
  "crossbeam-utils",

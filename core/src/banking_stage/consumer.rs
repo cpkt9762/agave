@@ -6,6 +6,7 @@ use {
         scheduler_messages::MaxAge,
     },
     crate::bundle_stage::bundle_account_locker::BundleAccountLocker,
+    arc_swap::ArcSwap,
     smallvec::SmallVec,
     solana_accounts_db::accounts::TransactionAccountLocksIterator,
     solana_measure::measure_us,
@@ -13,6 +14,7 @@ use {
         poh_recorder::PohRecorderError,
         transaction_recorder::{RecordTransactionsTimings, TransactionRecorder},
     },
+    solana_pubkey::Pubkey,
     solana_runtime::{
         bank::{
             Bank, LoadAndExecuteTransactionsOutput, entry_bytes_budget::EntryBytesReserveError,
@@ -30,7 +32,7 @@ use {
     },
     solana_transaction_error::{TransactionError, TransactionResult},
     solana_vote::vote_parser,
-    std::num::Saturating,
+    std::{collections::HashSet, num::Saturating, sync::Arc},
 };
 
 /// Consumer will create chunks of transactions from buffer with up to this size.
@@ -114,6 +116,7 @@ pub struct Consumer {
     committer: Committer,
     transaction_recorder: TransactionRecorder,
     log_messages_bytes_limit: Option<usize>,
+    pre_accounts_program_ids: Option<Arc<ArcSwap<HashSet<Pubkey>>>>,
 }
 
 impl Consumer {
@@ -126,7 +129,16 @@ impl Consumer {
             committer,
             transaction_recorder,
             log_messages_bytes_limit,
+            pre_accounts_program_ids: None,
         }
+    }
+
+    pub fn with_pre_accounts_program_ids(
+        mut self,
+        pre_accounts_program_ids: Option<Arc<ArcSwap<HashSet<Pubkey>>>>,
+    ) -> Self {
+        self.pre_accounts_program_ids = pre_accounts_program_ids;
+        self
     }
 
     pub fn process_and_record_transactions(
@@ -470,8 +482,12 @@ impl Consumer {
             };
         };
 
-        let (load_and_execute_transactions_output, load_execute_us) =
-            measure_us!(tx_execution_guard.load_and_execute_transactions(
+        let pre_accounts_guard = self
+            .pre_accounts_program_ids
+            .as_ref()
+            .map(|swap| swap.load_full());
+        let (load_and_execute_transactions_output, load_execute_us) = measure_us!(
+            tx_execution_guard.load_and_execute_transactions(
                 batch,
                 bank.max_processing_age(),
                 &mut execute_and_commit_timings.execute_timings,
@@ -480,16 +496,25 @@ impl Consumer {
                     account_overrides: None,
                     log_messages_bytes_limit: self.log_messages_bytes_limit,
                     limit_to_load_programs: true,
-                    recording_config: ExecutionRecordingConfig::new_single_setting(
-                        transaction_status_sender_enabled
-                    ),
+                    recording_config: ExecutionRecordingConfig {
+                        enable_cpi_recording: transaction_status_sender_enabled,
+                        enable_log_recording: transaction_status_sender_enabled,
+                        enable_return_data_recording: transaction_status_sender_enabled,
+                        enable_transaction_balance_recording: transaction_status_sender_enabled,
+                        enable_pre_accounts_recording: transaction_status_sender_enabled
+                            && pre_accounts_guard
+                                .as_ref()
+                                .is_some_and(|program_ids| !program_ids.is_empty()),
+                    },
                     drop_on_failure: flags.drop_on_failure,
                     all_or_nothing: flags.all_or_nothing,
                     strict_nonce_size_check: true,
                     drop_noop_transactions: true,
                     drop_bail_out_transactions: true,
+                    pre_accounts_program_ids: pre_accounts_guard.as_deref(),
                 }
-            ));
+            )
+        );
         execute_and_commit_timings.load_execute_us = load_execute_us;
         let successful_count = load_and_execute_transactions_output
             .processed_counts
@@ -523,6 +548,7 @@ impl Consumer {
             processing_results,
             processed_counts,
             balance_collector,
+            pre_accounts_collector,
         } = load_and_execute_transactions_output;
 
         let transaction_counts = LeaderProcessedTransactionCounts {
@@ -627,6 +653,7 @@ impl Consumer {
                     starting_transaction_index,
                     bank,
                     balance_collector,
+                    pre_accounts_collector,
                     &mut execute_and_commit_timings,
                     &processed_counts,
                 )
@@ -2154,5 +2181,83 @@ mod tests {
                 payer_before
             );
         }
+    }
+
+    #[test]
+    fn test_consumer_pre_accounts_dynamic_and_simulation_paths() {
+        let (status_sender, status_receiver) = bounded(16);
+        let TestFrame {
+            mint_keypair,
+            bank,
+            bank_forks: _bank_forks,
+            record_receiver: _record_receiver,
+            consumer,
+        } = setup_test(Some(TransactionStatusSender {
+            sender: status_sender,
+            dependency_tracker: None,
+        }));
+
+        let dynamic_program_ids = Arc::new(ArcSwap::from_pointee(HashSet::new()));
+        let consumer = consumer.with_pre_accounts_program_ids(Some(Arc::clone(&dynamic_program_ids)));
+
+        let recipient = Pubkey::new_unique();
+        let tx_sim = sanitize_transactions(vec![system_transaction::transfer(
+            &mint_keypair,
+            &recipient,
+            50,
+            bank.last_blockhash(),
+        )]);
+        // Enable dynamic program_ids and run simulate=true: must NOT emit status batch.
+        dynamic_program_ids.store(Arc::new(HashSet::from([system_program::id()])));
+        let sim_out = consumer.process_and_record_aged_transactions(
+            &bank,
+            &tx_sim,
+            &[MaxAge::MAX],
+            &ExecutionFlags {
+                simulate: true,
+                drop_on_failure: false,
+                all_or_nothing: false,
+            },
+            None,
+            false,
+            None,
+        );
+        assert!(
+            sim_out
+                .execute_and_commit_transactions_output
+                .commit_transactions_result
+                .is_ok()
+        );
+        assert!(status_receiver.try_recv().is_err());
+
+        // Real execution of two sequential transfers in one batch must emit sequential pre-states.
+        let txs = sanitize_transactions(vec![
+            system_transaction::transfer(&mint_keypair, &recipient, 100, bank.last_blockhash()),
+            system_transaction::transfer(&mint_keypair, &recipient, 200, bank.last_blockhash()),
+        ]);
+        let out = consumer.process_and_record_transactions(&bank, &txs);
+        assert!(
+            out.execute_and_commit_transactions_output
+                .commit_transactions_result
+                .is_ok()
+        );
+        let TransactionStatusMessage::Batch((batch, _)) = status_receiver
+            .try_recv()
+            .expect("status batch must be emitted")
+        else {
+            panic!("expected TransactionStatusMessage::Batch");
+        };
+        assert_eq!(batch.pre_accounts.len(), 2);
+        // tx0 sees recipient absent (0 lamports -> not yet created), tx1 sees recipient with 100 lamports.
+        assert!(
+            !batch.pre_accounts[0]
+                .iter()
+                .any(|entry| entry.pubkey == recipient)
+        );
+        let tx1_recipient = batch.pre_accounts[1]
+            .iter()
+            .find(|entry| entry.pubkey == recipient)
+            .expect("tx1 must observe post-tx0 recipient pre-account");
+        assert_eq!(tx1_recipient.lamports, 100);
     }
 }
