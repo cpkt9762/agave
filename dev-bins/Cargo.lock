@@ -235,19 +235,20 @@ name = "agave-geyser-plugin-host"
 version = "4.5.2"
 dependencies = [
  "agave-geyser-plugin-interface",
+ "arc-swap",
  "json5",
  "libloading",
  "log",
  "serde_json",
+ "solana-pubkey 4.4.0",
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "agave-geyser-plugin-interface"
 version = "6.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a91c20a2247c7c7597bf38599b3a2d99292218ced923487c390357b37059722f"
 dependencies = [
+ "arc-swap",
  "log",
  "solana-bls-signatures",
  "solana-clock",
@@ -7340,6 +7341,7 @@ dependencies = [
  "agave-votor-messages",
  "agave-worker-pool",
  "anyhow",
+ "arc-swap",
  "bitflags 2.13.2",
  "bytes",
  "bzip2",
@@ -8791,6 +8793,7 @@ name = "solana-svm"
 version = "4.5.2"
 dependencies = [
  "agave-feature-set",
+ "agave-geyser-plugin-interface",
  "agave-precompiles",
  "ahash 0.8.12",
  "log",
@@ -9335,6 +9338,7 @@ version = "4.5.2"
 dependencies = [
  "agave-jemalloc",
  "agave-wake-channel",
+ "arc-swap",
  "crossbeam-channel",
  "crossbeam-queue",
  "crossbeam-utils",
