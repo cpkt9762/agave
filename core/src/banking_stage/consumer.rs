@@ -156,6 +156,23 @@ impl Consumer {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn pre_accounts_program_ids(&self) -> Option<&Arc<ArcSwap<HashSet<Pubkey>>>> {
+        self.pre_accounts_program_ids.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pre_accounts_cpi_program_ids(&self) -> Option<&Arc<HashSet<Pubkey>>> {
+        self.pre_accounts_cpi_program_ids.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pre_accounts_derivation(
+        &self,
+    ) -> solana_svm::pre_accounts_derived::PreAccountsDerivationConfig {
+        self.pre_accounts_derivation
+    }
+
     pub fn process_and_record_transactions(
         &self,
         bank: &Bank,
@@ -501,8 +518,8 @@ impl Consumer {
             .pre_accounts_program_ids
             .as_ref()
             .map(|swap| swap.load_full());
-        let (load_and_execute_transactions_output, load_execute_us) = measure_us!(
-            tx_execution_guard.load_and_execute_transactions(
+        let (load_and_execute_transactions_output, load_execute_us) =
+            measure_us!(tx_execution_guard.load_and_execute_transactions(
                 batch,
                 bank.max_processing_age(),
                 &mut execute_and_commit_timings.execute_timings,
@@ -531,8 +548,7 @@ impl Consumer {
                     pre_accounts_cpi_program_ids: self.pre_accounts_cpi_program_ids.as_deref(),
                     pre_accounts_derivation: self.pre_accounts_derivation,
                 }
-            )
-        );
+            ));
         execute_and_commit_timings.load_execute_us = load_execute_us;
         let successful_count = load_and_execute_transactions_output
             .processed_counts
@@ -2216,7 +2232,8 @@ mod tests {
         }));
 
         let dynamic_program_ids = Arc::new(ArcSwap::from_pointee(HashSet::new()));
-        let consumer = consumer.with_pre_accounts_program_ids(Some(Arc::clone(&dynamic_program_ids)));
+        let consumer =
+            consumer.with_pre_accounts_program_ids(Some(Arc::clone(&dynamic_program_ids)));
 
         let recipient = Pubkey::new_unique();
         let tx_sim = sanitize_transactions(vec![system_transaction::transfer(

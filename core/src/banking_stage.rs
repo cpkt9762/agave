@@ -593,16 +593,7 @@ impl BankingStage {
             let consume_worker = ConsumeWorker::new(
                 exit.clone(),
                 work_receiver,
-                Consumer::new(
-                    self.committer.clone(),
-                    self.transaction_recorder.clone(),
-                    self.log_messages_bytes_limit,
-                )
-                .with_pre_accounts_program_ids(self.pre_accounts_program_ids.clone())
-                .with_pre_accounts_cpi_and_derivation(
-                    self.pre_accounts_cpi_program_ids.clone(),
-                    self.pre_accounts_derivation,
-                ),
+                self.build_consumer(),
                 finished_work_sender.clone(),
                 self.poh_recorder.read().unwrap().shared_leader_state(),
             );
@@ -685,16 +676,7 @@ impl BankingStage {
             let (finished_work_sender, finished_work_receiver) = unbounded();
 
             // Spawn the worker threads
-            let consumer = Consumer::new(
-                self.committer.clone(),
-                self.transaction_recorder.clone(),
-                self.log_messages_bytes_limit,
-            )
-            .with_pre_accounts_program_ids(self.pre_accounts_program_ids.clone())
-            .with_pre_accounts_cpi_and_derivation(
-                self.pre_accounts_cpi_program_ids.clone(),
-                self.pre_accounts_derivation,
-            );
+            let consumer = self.build_consumer();
             let mut worker_metrics = Vec::with_capacity(num_workers);
             for index in 0..num_workers {
                 let consume_worker = ConsumeWorker::new(
@@ -771,17 +753,26 @@ impl BankingStage {
         Ok(threads)
     }
 
-    fn spawn_vote_worker(&self, bundle_account_locker: BundleAccountLocker) -> JoinHandle<()> {
+    fn build_consumer(&self) -> Consumer {
+        Consumer::new(
+            self.committer.clone(),
+            self.transaction_recorder.clone(),
+            self.log_messages_bytes_limit,
+        )
+        .with_pre_accounts_program_ids(self.pre_accounts_program_ids.clone())
+        .with_pre_accounts_cpi_and_derivation(
+            self.pre_accounts_cpi_program_ids.clone(),
+            self.pre_accounts_derivation,
+        )
+    }
+
+    fn build_vote_worker(&self, bundle_account_locker: BundleAccountLocker) -> VoteWorker {
         let vote_storage = VoteStorage::new(&self.bank_forks.read().unwrap().working_bank());
         let tpu_receiver =
             VotePacketReceiver::new(self.tpu_vote_receiver.clone(), self.filter_keys.clone());
         let gossip_receiver =
             VotePacketReceiver::new(self.gossip_vote_receiver.clone(), self.filter_keys.clone());
-        let consumer = Consumer::new(
-            self.committer.clone(),
-            self.transaction_recorder.clone(),
-            self.log_messages_bytes_limit,
-        );
+        let consumer = self.build_consumer();
         let migration_status = self.bank_forks.read().unwrap().migration_status();
         let decision_maker = DecisionMaker::new(
             self.poh_recorder.read().unwrap().shared_leader_state(),
@@ -789,25 +780,24 @@ impl BankingStage {
             self.alpenglow_slot_clock.clone(),
         );
 
-        let worker_exit_signal = self.worker_exit_signal.clone();
-        let shutdown_signal = self.banking_shutdown_signal.clone();
-        let bank_forks = self.bank_forks.clone();
+        VoteWorker::new(
+            self.worker_exit_signal.clone(),
+            self.banking_shutdown_signal.clone(),
+            decision_maker,
+            tpu_receiver,
+            gossip_receiver,
+            vote_storage,
+            self.bank_forks.clone(),
+            consumer,
+            bundle_account_locker,
+        )
+    }
+
+    fn spawn_vote_worker(&self, bundle_account_locker: BundleAccountLocker) -> JoinHandle<()> {
+        let vote_worker = self.build_vote_worker(bundle_account_locker);
         Builder::new()
             .name("solBanknStgVote".to_string())
-            .spawn(move || {
-                VoteWorker::new(
-                    worker_exit_signal,
-                    shutdown_signal,
-                    decision_maker,
-                    tpu_receiver,
-                    gossip_receiver,
-                    vote_storage,
-                    bank_forks,
-                    consumer,
-                    bundle_account_locker,
-                )
-                .run()
-            })
+            .spawn(move || vote_worker.run())
             .unwrap()
     }
 
@@ -879,16 +869,7 @@ mod external {
                     .map(|arenas| arena_for_worker(arenas, index));
                 let consume_worker = ExternalWorker::new(
                     self.worker_exit_signal.clone(),
-                    Consumer::new(
-                        self.committer.clone(),
-                        self.transaction_recorder.clone(),
-                        self.log_messages_bytes_limit,
-                    )
-                    .with_pre_accounts_program_ids(self.pre_accounts_program_ids.clone())
-                    .with_pre_accounts_cpi_and_derivation(
-                        self.pre_accounts_cpi_program_ids.clone(),
-                        self.pre_accounts_derivation,
-                    ),
+                    self.build_consumer(),
                     allocator,
                     self.poh_recorder.read().unwrap().shared_leader_state(),
                     self.bank_forks.read().unwrap().sharable_banks(),
@@ -925,16 +906,7 @@ mod external {
                 let id = index as u32;
                 let consume_worker = ExternalWorker::new(
                     self.worker_exit_signal.clone(),
-                    Consumer::new(
-                        self.committer.clone(),
-                        self.transaction_recorder.clone(),
-                        self.log_messages_bytes_limit,
-                    )
-                    .with_pre_accounts_program_ids(self.pre_accounts_program_ids.clone())
-                    .with_pre_accounts_cpi_and_derivation(
-                        self.pre_accounts_cpi_program_ids.clone(),
-                        self.pre_accounts_derivation,
-                    ),
+                    self.build_consumer(),
                     allocator,
                     self.poh_recorder.read().unwrap().shared_leader_state(),
                     self.bank_forks.read().unwrap().sharable_banks(),
@@ -1134,6 +1106,7 @@ mod tests {
         solana_system_transaction as system_transaction,
         solana_transaction::{Transaction, sanitized::SanitizedTransaction},
         std::{assert_matches, sync::atomic::Ordering, thread::sleep, time::Instant},
+        test_case::test_case,
     };
 
     pub(crate) fn sanitize_transactions(
@@ -1614,5 +1587,139 @@ mod tests {
         // For these tests there's only 1 slot, don't want to run out of ticks
         config_info.genesis_config.ticks_per_slot *= 1024;
         config_info
+    }
+
+    #[test_case(true, true, true, true ; "shared_registry_cpi_and_both_derivations")]
+    #[test_case(true, false, true, false ; "shared_registry_dlmm_only")]
+    #[test_case(false, true, false, true ; "no_registry_cpi_whirlpool_only")]
+    #[test_case(false, false, false, false ; "all_disabled")]
+    fn test_build_consumer_and_vote_worker_propagate_pre_accounts_config(
+        with_registry: bool,
+        with_cpi: bool,
+        derive_dlmm: bool,
+        derive_whirlpool: bool,
+    ) {
+        let genesis_config = create_genesis_config(2).genesis_config;
+        let (bank, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+        let Channels {
+            non_vote_sender,
+            non_vote_receiver,
+            tpu_vote_sender,
+            tpu_vote_receiver,
+            gossip_vote_sender,
+            gossip_vote_receiver,
+        } = Channels::new();
+        let ledger_path = get_tmp_ledger_path_auto_delete!();
+        let blockstore = Arc::new(
+            Blockstore::open(ledger_path.path())
+                .expect("Expected to be able to open database ledger"),
+        );
+        let (
+            exit,
+            poh_recorder,
+            _poh_controller,
+            transaction_recorder,
+            poh_service,
+            _entry_receiver,
+        ) = create_test_recorder(bank, blockstore, None, None);
+        let (replay_vote_sender, _replay_vote_receiver) = bounded(1024);
+
+        let initial_program_id = solana_pubkey::new_rand();
+        let added_program_id = solana_pubkey::new_rand();
+        let cpi_program_id = solana_pubkey::new_rand();
+
+        let pre_accounts_program_ids = with_registry.then(|| {
+            Arc::new(arc_swap::ArcSwap::from_pointee(HashSet::from([
+                initial_program_id,
+            ])))
+        });
+        let pre_accounts_cpi_program_ids =
+            with_cpi.then(|| Arc::new(HashSet::from([cpi_program_id])));
+        let pre_accounts_derivation =
+            solana_svm::pre_accounts_derived::PreAccountsDerivationConfig {
+                dlmm: derive_dlmm,
+                whirlpool: derive_whirlpool,
+                max_keys: 16,
+                max_bytes: 65_536,
+            };
+
+        let stage = BankingStage {
+            banking_shutdown_signal: CancellationToken::new(),
+            worker_exit_signal: Arc::new(AtomicBool::new(false)),
+            worker_thread_arenas: None,
+            banking_control_receiver: mpsc::channel(1).1,
+            tpu_vote_receiver,
+            gossip_vote_receiver,
+            non_vote_receiver,
+            transaction_recorder,
+            poh_recorder,
+            bank_forks,
+            alpenglow_slot_clock: SharedAlpenglowSlotClock::default(),
+            committer: Committer::new(None, replay_vote_sender, None),
+            log_messages_bytes_limit: Some(1024),
+            filter_keys: Arc::new(HashSet::new()),
+            priority_floor: Arc::new(SchedulerPriorityFloor::new()),
+            pre_accounts_program_ids: pre_accounts_program_ids.clone(),
+            pre_accounts_cpi_program_ids: pre_accounts_cpi_program_ids.clone(),
+            pre_accounts_derivation,
+            threads: FuturesUnordered::default(),
+            bundle_account_locker: BundleAccountLocker::default(),
+            tip_processing_dependencies: None,
+            bam_dependencies: None,
+        };
+
+        let consumer = stage.build_consumer();
+        let vote_worker = stage.build_vote_worker(BundleAccountLocker::default());
+        let vote_consumer = vote_worker.consumer();
+
+        for target in [&consumer, vote_consumer] {
+            match (&pre_accounts_program_ids, target.pre_accounts_program_ids()) {
+                (Some(expected), Some(actual)) => {
+                    assert!(Arc::ptr_eq(expected, actual));
+                    assert!(actual.load().contains(&initial_program_id));
+                }
+                (None, None) => {}
+                _ => panic!("pre_accounts_program_ids mismatch on built consumer"),
+            }
+            match (
+                &pre_accounts_cpi_program_ids,
+                target.pre_accounts_cpi_program_ids(),
+            ) {
+                (Some(expected), Some(actual)) => {
+                    assert!(Arc::ptr_eq(expected, actual));
+                    assert!(actual.contains(&cpi_program_id));
+                }
+                (None, None) => {}
+                _ => panic!("pre_accounts_cpi_program_ids mismatch on built consumer"),
+            }
+            assert_eq!(target.pre_accounts_derivation(), pre_accounts_derivation);
+        }
+
+        if let Some(shared_registry) = &pre_accounts_program_ids {
+            shared_registry.store(Arc::new(HashSet::from([
+                initial_program_id,
+                added_program_id,
+            ])));
+            assert!(
+                vote_consumer
+                    .pre_accounts_program_ids()
+                    .expect("vote worker consumer must share dynamic registry")
+                    .load()
+                    .contains(&added_program_id)
+            );
+            assert!(
+                consumer
+                    .pre_accounts_program_ids()
+                    .expect("consumer must share dynamic registry")
+                    .load()
+                    .contains(&added_program_id)
+            );
+        }
+
+        drop(non_vote_sender);
+        drop(tpu_vote_sender);
+        drop(gossip_vote_sender);
+        exit.store(true, Ordering::Relaxed);
+        poh_service.join().unwrap();
     }
 }
