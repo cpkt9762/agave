@@ -40,6 +40,7 @@ members = [
     "geyser-plugin-host/test-plugin",
     "geyser-plugin-interface",
     "geyser-plugin-manager",
+    "geyser-plugin/solana-shm-accounts",
     "gossip",
     "gossip-cli",
     "install",
