@@ -86,6 +86,9 @@ impl Bank {
                         drop_noop_transactions: true,
                         drop_bail_out_transactions: true,
                         pre_accounts_program_ids: None,
+                        pre_accounts_cpi_program_ids: None,
+                        pre_accounts_derivation:
+                            solana_svm::pre_accounts_derived::PreAccountsDerivationConfig::default(),
                     },
                     Some(&mut program_cache_for_tx_batch),
                 ),

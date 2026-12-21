@@ -117,6 +117,8 @@ pub struct Consumer {
     transaction_recorder: TransactionRecorder,
     log_messages_bytes_limit: Option<usize>,
     pre_accounts_program_ids: Option<Arc<ArcSwap<HashSet<Pubkey>>>>,
+    pre_accounts_cpi_program_ids: Option<Arc<HashSet<Pubkey>>>,
+    pre_accounts_derivation: solana_svm::pre_accounts_derived::PreAccountsDerivationConfig,
 }
 
 impl Consumer {
@@ -130,6 +132,9 @@ impl Consumer {
             transaction_recorder,
             log_messages_bytes_limit,
             pre_accounts_program_ids: None,
+            pre_accounts_cpi_program_ids: None,
+            pre_accounts_derivation:
+                solana_svm::pre_accounts_derived::PreAccountsDerivationConfig::default(),
         }
     }
 
@@ -138,6 +143,16 @@ impl Consumer {
         pre_accounts_program_ids: Option<Arc<ArcSwap<HashSet<Pubkey>>>>,
     ) -> Self {
         self.pre_accounts_program_ids = pre_accounts_program_ids;
+        self
+    }
+
+    pub fn with_pre_accounts_cpi_and_derivation(
+        mut self,
+        pre_accounts_cpi_program_ids: Option<Arc<HashSet<Pubkey>>>,
+        pre_accounts_derivation: solana_svm::pre_accounts_derived::PreAccountsDerivationConfig,
+    ) -> Self {
+        self.pre_accounts_cpi_program_ids = pre_accounts_cpi_program_ids;
+        self.pre_accounts_derivation = pre_accounts_derivation;
         self
     }
 
@@ -502,9 +517,10 @@ impl Consumer {
                         enable_return_data_recording: transaction_status_sender_enabled,
                         enable_transaction_balance_recording: transaction_status_sender_enabled,
                         enable_pre_accounts_recording: transaction_status_sender_enabled
-                            && pre_accounts_guard
-                                .as_ref()
-                                .is_some_and(|program_ids| !program_ids.is_empty()),
+                            && solana_svm::pre_accounts_collector::pre_accounts_enabled(
+                                pre_accounts_guard.as_deref(),
+                                self.pre_accounts_cpi_program_ids.as_deref(),
+                            ),
                     },
                     drop_on_failure: flags.drop_on_failure,
                     all_or_nothing: flags.all_or_nothing,
@@ -512,6 +528,8 @@ impl Consumer {
                     drop_noop_transactions: true,
                     drop_bail_out_transactions: true,
                     pre_accounts_program_ids: pre_accounts_guard.as_deref(),
+                    pre_accounts_cpi_program_ids: self.pre_accounts_cpi_program_ids.as_deref(),
+                    pre_accounts_derivation: self.pre_accounts_derivation,
                 }
             )
         );

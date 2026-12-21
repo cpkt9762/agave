@@ -20,7 +20,8 @@ use {
     solana_runtime_transaction::transaction_with_meta::{TransactionWithMeta, writable_accounts},
     solana_signature::Signature,
     solana_svm::{
-        pre_accounts_collector::{PreAccountEntry, PreAccountsCollector},
+        pre_accounts_collector::{PreAccountEntry, PreAccountsCollector, pre_accounts_enabled},
+        pre_accounts_derived::PreAccountsDerivationConfig,
         transaction_commit_result::{
             TransactionCommitResult, TransactionCommitResultExtensions as _,
         },
@@ -106,6 +107,7 @@ pub struct TransactionBatchWithIndexes<'a, 'b, Tx: TransactionWithMeta> {
     pub transaction_indexes: Vec<usize>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn execute_batch<'a>(
     batch: &'a TransactionBatchWithIndexes<impl TransactionWithMeta>,
     bank: &'a Arc<Bank>,
@@ -115,6 +117,8 @@ pub fn execute_batch<'a>(
     timings: &'a mut ExecuteTimings,
     log_messages_bytes_limit: Option<usize>,
     pre_accounts_program_ids: Option<&'a HashSet<Pubkey>>,
+    pre_accounts_cpi_program_ids: Option<&'a HashSet<Pubkey>>,
+    pre_accounts_derivation: PreAccountsDerivationConfig,
     prioritization_fee_cache: Option<&'a PrioritizationFeeCache>,
 ) -> TransactionResult<Vec<TransactionCost>> {
     let TransactionBatchWithIndexes {
@@ -135,7 +139,7 @@ pub fn execute_batch<'a>(
         enable_return_data_recording: transaction_status_sender.is_some(),
         enable_transaction_balance_recording: transaction_status_sender.is_some(),
         enable_pre_accounts_recording: transaction_status_sender.is_some()
-            && pre_accounts_program_ids.is_some_and(|ids| !ids.is_empty()),
+            && pre_accounts_enabled(pre_accounts_program_ids, pre_accounts_cpi_program_ids),
     };
 
     let (commit_results, balance_collector, pre_accounts_collector) = batch
@@ -146,6 +150,8 @@ pub fn execute_batch<'a>(
             timings,
             log_messages_bytes_limit,
             pre_accounts_program_ids,
+            pre_accounts_cpi_program_ids,
+            pre_accounts_derivation,
             pre_commit_callback,
         )?;
 
@@ -586,6 +592,8 @@ mod tests {
             None,
             None,
             None,
+            PreAccountsDerivationConfig::default(),
+            None,
         );
 
         if expected_tx_result.is_ok() {
@@ -681,6 +689,171 @@ mod tests {
         assert_eq!(
             commit_results,
             vec![Err(TransactionError::AlreadyProcessed)]
+        );
+    }
+
+    #[test_matrix([false, true], [false, true])]
+    fn test_pre_accounts_cpi_execute_batch_enablement(top: bool, cpi: bool) {
+        let GenesisConfigInfo {
+            genesis_config,
+            mint_keypair,
+            ..
+        } = create_genesis_config_with_leader(1_000_000_000, &Pubkey::new_unique(), 100);
+        let bank = Bank::new_for_tests(&genesis_config);
+        let (bank, _bank_forks) = bank.wrap_with_bank_forks_for_tests();
+        let bank = Arc::new(bank);
+        let tx = system_transaction::transfer(
+            &mint_keypair,
+            &Pubkey::new_unique(),
+            1,
+            genesis_config.hash(),
+        );
+        let program =
+            tx.message.account_keys[usize::from(tx.message.instructions[0].program_id_index)];
+        let payer = tx.message.account_keys[0];
+        let tx = RuntimeTransaction::from_transaction_for_tests(tx);
+        let batch = TransactionBatchWithIndexes {
+            batch: bank.prepare_unlocked_batch_from_single_tx(&tx),
+            transaction_indexes: vec![5],
+        };
+        let ids = HashSet::from([program]);
+        let (sender, receiver) = bounded(1);
+        let status_sender = TransactionStatusSender {
+            sender,
+            dependency_tracker: None,
+        };
+        execute_batch(
+            &batch,
+            &bank,
+            Some(&status_sender),
+            None,
+            ReplayVoteSendType::VerifiedExecuted,
+            &mut ExecuteTimings::default(),
+            None,
+            top.then_some(&ids),
+            cpi.then_some(&ids),
+            PreAccountsDerivationConfig::default(),
+            None,
+        )
+        .expect("transfer executes with every capture configuration");
+        let TransactionStatusMessage::Batch((status, _)) =
+            receiver.try_recv().expect("status batch emitted")
+        else {
+            panic!("expected batch")
+        };
+        assert_eq!(status.transaction_indexes, vec![5]);
+        assert_eq!(
+            status.pre_accounts.len(),
+            1,
+            "disabled capture retains transaction alignment"
+        );
+        assert_eq!(status.pre_accounts[0].is_empty(), !(top || cpi));
+        if top || cpi {
+            assert_eq!(
+                status.pre_accounts[0]
+                    .iter()
+                    .filter(|account| account.pubkey == payer)
+                    .count(),
+                1
+            );
+        }
+        assert_eq!(bank.transaction_count(), 1);
+        assert_eq!(bank.transaction_error_count(), 0);
+    }
+
+    #[test]
+    fn pre_accounts_derived_execute_batch_preserves_bank_hash() {
+        use solana_account::AccountSharedData;
+
+        let GenesisConfigInfo {
+            genesis_config,
+            mint_keypair,
+            ..
+        } = create_genesis_config_with_leader(1_000_000_000, &Pubkey::new_unique(), 100);
+        let pool = Pubkey::new_unique();
+        let whirlpool = solana_pubkey::pubkey!("whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc");
+        let derived =
+            Pubkey::find_program_address(&[b"tick_array", pool.as_ref(), b"0"], &whirlpool).0;
+        let recipient = Pubkey::new_unique();
+        let mut tx =
+            system_transaction::transfer(&mint_keypair, &recipient, 1, genesis_config.hash());
+        tx.message.account_keys.insert(2, pool);
+        tx.message.instructions[0].program_id_index += 1;
+        tx.message.instructions[0].accounts.push(2);
+        tx.sign(&[&mint_keypair], genesis_config.hash());
+        let tx = RuntimeTransaction::from_transaction_for_tests(tx);
+        let ids = HashSet::from([solana_sdk_ids::system_program::id()]);
+        let mut results = Vec::new();
+        for enabled in [false, true] {
+            let bank = Bank::new_for_tests(&genesis_config);
+            let mut data = vec![0; 653];
+            data[..8].copy_from_slice(&[0x3f, 0x95, 0xd1, 0x0c, 0xe1, 0x80, 0x63, 0x09]);
+            data[41..43].copy_from_slice(&1u16.to_le_bytes());
+            let mut pool_account = AccountSharedData::new(1_000_000_000, 653, &whirlpool);
+            pool_account.set_data_from_slice(&data);
+            bank.store_account(&pool, &pool_account);
+            let mut array = AccountSharedData::new(1_000_000, 3, &whirlpool);
+            array.set_data_from_slice(&[3, 2, 1]);
+            bank.store_account(&derived, &array);
+            let (bank, _forks) = bank.wrap_with_bank_forks_for_tests();
+            let bank = Arc::new(bank);
+            let (sender, receiver) = bounded(1);
+            let sender = TransactionStatusSender {
+                sender,
+                dependency_tracker: None,
+            };
+            {
+                let batch = TransactionBatchWithIndexes {
+                    batch: bank.prepare_sanitized_batch(slice::from_ref(&tx)),
+                    transaction_indexes: vec![9],
+                };
+                assert!(
+                    batch.batch.lock_results()[0].is_ok(),
+                    "real pool write lock acquired"
+                );
+                execute_batch(
+                    &batch,
+                    &bank,
+                    Some(&sender),
+                    None,
+                    ReplayVoteSendType::VerifiedExecuted,
+                    &mut ExecuteTimings::default(),
+                    None,
+                    Some(&ids),
+                    None,
+                    PreAccountsDerivationConfig {
+                        whirlpool: enabled,
+                        ..PreAccountsDerivationConfig::default()
+                    },
+                    None,
+                )
+                .expect("transfer executes with derived collection enabled or disabled");
+            }
+            let TransactionStatusMessage::Batch((status, _)) =
+                receiver.try_recv().expect("status emitted")
+            else {
+                panic!("expected batch");
+            };
+            let extra = status.pre_accounts[0]
+                .iter()
+                .find(|entry| entry.pubkey == derived);
+            assert_eq!(extra.is_some(), enabled);
+            if let Some(extra) = extra {
+                assert_eq!(extra.data, [3, 2, 1]);
+                assert_eq!(extra.lamports, 1_000_000);
+            }
+            assert_eq!(bank.transaction_error_count(), 0);
+            bank.freeze();
+            results.push((
+                bank.hash(),
+                bank.get_account(&derived),
+                bank.get_account(&pool),
+                bank.get_account(&recipient),
+            ));
+        }
+        assert_eq!(
+            results[0], results[1],
+            "capture must not change committed accounts or full Bank hash"
         );
     }
 }
