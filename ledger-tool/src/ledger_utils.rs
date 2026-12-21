@@ -132,7 +132,7 @@ pub fn load_and_process_ledger(
     arg_matches: &ArgMatches,
     genesis_config: &GenesisConfig,
     blockstore: Arc<Blockstore>,
-    process_options: ProcessOptions,
+    mut process_options: ProcessOptions,
     transaction_status_sender: Option<TransactionStatusSender>,
 ) -> Result<LoadAndProcessLedgerOutput, LoadAndProcessLedgerError> {
     let mut starting_slot = 0; // default start check with genesis
@@ -271,7 +271,7 @@ pub fn load_and_process_ledger(
     snapshot_utils::purge_incomplete_bank_snapshots(&snapshot_config.bank_snapshots_dir);
 
     let geyser_plugin_active = arg_matches.is_present("geyser_plugin_config");
-    let (accounts_update_notifier, transaction_notifier) = if geyser_plugin_active {
+    let geyser_service = if geyser_plugin_active {
         let geyser_config_files = values_t_or_exit!(arg_matches, "geyser_plugin_config", String)
             .into_iter()
             .map(PathBuf::from)
@@ -279,16 +279,25 @@ pub fn load_and_process_ledger(
 
         let (confirmed_bank_sender, confirmed_bank_receiver) = unbounded();
         drop(confirmed_bank_sender);
-        let geyser_service =
+        Some(
             GeyserPluginService::new(confirmed_bank_receiver, false, &geyser_config_files)
-                .map_err(LoadAndProcessLedgerError::GeyserServiceSetup)?;
-        (
-            geyser_service.get_accounts_update_notifier(),
-            geyser_service.get_transaction_notifier(),
+                .map_err(LoadAndProcessLedgerError::GeyserServiceSetup)?,
         )
     } else {
-        (None, None)
+        None
     };
+    let accounts_update_notifier = geyser_service
+        .as_ref()
+        .and_then(GeyserPluginService::get_accounts_update_notifier);
+    let transaction_notifier = geyser_service
+        .as_ref()
+        .and_then(GeyserPluginService::get_transaction_notifier);
+    if let Some(pre_accounts_program_ids) = geyser_service
+        .as_ref()
+        .and_then(GeyserPluginService::get_resolved_pre_accounts_program_ids)
+    {
+        process_options.pre_accounts_program_ids = Some(pre_accounts_program_ids);
+    }
 
     let exit = Arc::new(AtomicBool::new(false));
 
@@ -489,6 +498,7 @@ pub fn load_and_process_ledger(
     if let Some(service) = transaction_status_service {
         service.join().unwrap();
     }
+    drop(geyser_service);
 
     result
 }
@@ -624,14 +634,42 @@ mod tests {
         super::*,
         agave_snapshots::{paths::BANK_SNAPSHOTS_DIR, snapshot_config::SnapshotConfig},
         clap::{App, Arg},
+        solana_geyser_plugin_manager::geyser_plugin_service::{
+            ArcSwap, select_pre_accounts_program_ids,
+        },
         solana_ledger::{
             blockstore::Blockstore, blockstore_processor::ProcessOptions,
             genesis_utils::create_genesis_config,
         },
+        solana_pubkey::Pubkey,
         solana_runtime::{bank::Bank, snapshot_bank_utils},
-        std::fs,
+        std::{collections::HashSet, fs},
         tempfile::TempDir,
     };
+
+    #[test]
+    fn test_select_pre_accounts_program_ids_prefers_shared_then_static_then_none() {
+        let shared_id = Pubkey::new_unique();
+        let added_id = Pubkey::new_unique();
+        let static_id = Pubkey::new_unique();
+
+        let shared = Arc::new(ArcSwap::from_pointee(HashSet::from([shared_id])));
+        let selected_shared =
+            select_pre_accounts_program_ids(Some(Arc::clone(&shared)), HashSet::from([static_id]))
+                .expect("shared registry must be selected when present");
+        assert!(Arc::ptr_eq(&selected_shared, &shared));
+        assert!(selected_shared.load().contains(&shared_id));
+        assert!(!selected_shared.load().contains(&static_id));
+
+        shared.store(Arc::new(HashSet::from([shared_id, added_id])));
+        assert!(selected_shared.load().contains(&added_id));
+
+        let selected_static = select_pre_accounts_program_ids(None, HashSet::from([static_id]))
+            .expect("non-empty static set must be wrapped in ArcSwap");
+        assert_eq!(*selected_static.load_full(), HashSet::from([static_id]));
+
+        assert!(select_pre_accounts_program_ids(None, HashSet::new()).is_none());
+    }
 
     /// Ensure that snapshot slot is properly loaded and set as latest_full_snapshot_slot in accounts db
     /// when snapshot_slot is provided as an argument to load_and_process_ledger.
