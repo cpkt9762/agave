@@ -92,6 +92,11 @@ impl VoteWorker {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn consumer(&self) -> &Consumer {
+        &self.consumer
+    }
+
     pub fn run(mut self) {
         let mut banking_stage_stats = BankingStageStats::new();
         let mut slot_metrics_tracker = LeaderSlotMetricsTracker::default();
