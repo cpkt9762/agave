@@ -260,6 +260,8 @@ impl BundleStage {
         replay_vote_sender: ReplayVoteSender,
         log_messages_bytes_limit: Option<usize>,
         pre_accounts_program_ids: Option<Arc<ArcSwap<std::collections::HashSet<Pubkey>>>>,
+        pre_accounts_cpi_program_ids: Option<Arc<std::collections::HashSet<Pubkey>>>,
+        pre_accounts_derivation: solana_svm::pre_accounts_derived::PreAccountsDerivationConfig,
         exit: Arc<AtomicBool>,
         tip_manager: TipManager,
         bundle_account_locker: BundleAccountLocker,
@@ -280,7 +282,11 @@ impl BundleStage {
         );
 
         let consumer = Consumer::new(committer, transaction_recorder, log_messages_bytes_limit)
-            .with_pre_accounts_program_ids(pre_accounts_program_ids);
+            .with_pre_accounts_program_ids(pre_accounts_program_ids)
+            .with_pre_accounts_cpi_and_derivation(
+                pre_accounts_cpi_program_ids,
+                pre_accounts_derivation,
+            );
 
         let block_builder_fee_info = block_builder_fee_info.clone();
         let cluster_info = cluster_info.clone();
@@ -1324,6 +1330,8 @@ mod tests {
             replay_vote_sender,
             None,
             None,
+            None,
+            solana_svm::pre_accounts_derived::PreAccountsDerivationConfig::default(),
             exit.clone(),
             jito_tip_manager(
                 Pubkey::new_unique(),

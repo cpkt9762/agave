@@ -8,7 +8,9 @@ use {
         },
         account_overrides::AccountOverrides,
         nonce_info::NonceInfo,
-        pre_accounts_collector::{PreAccountsCollectionRoutines, PreAccountsCollector},
+        pre_accounts_collector::{
+            PreAccountsCollectionRoutines, PreAccountsCollector, pre_accounts_enabled,
+        },
         program_loader::{filter_executable_program_accounts, load_program_with_pubkey},
         rollback_accounts::RollbackAccounts,
         transaction_account_state_info::{
@@ -162,6 +164,10 @@ pub struct TransactionProcessingConfig<'a> {
     pub drop_bail_out_transactions: bool,
     /// Program IDs for which pre-execution account data is captured (None = disabled).
     pub pre_accounts_program_ids: Option<&'a HashSet<Pubkey>>,
+    /// Opt-in CPI program IDs matched against any resolved transaction account key.
+    pub pre_accounts_cpi_program_ids: Option<&'a HashSet<Pubkey>>,
+    /// Bounded opt-in pool-derived pre-accounts configuration.
+    pub pre_accounts_derivation: crate::pre_accounts_derived::PreAccountsDerivationConfig,
 }
 
 /// Runtime environment for transaction batch processing.
@@ -538,7 +544,10 @@ impl<FG: ForkGraph> TransactionBatchProcessor<FG> {
 
         let pre_accounts_program_ids = config.pre_accounts_program_ids;
         let mut pre_accounts_collector = (config.recording_config.enable_pre_accounts_recording
-            && pre_accounts_program_ids.is_some_and(|ids| !ids.is_empty()))
+            && pre_accounts_enabled(
+                pre_accounts_program_ids,
+                config.pre_accounts_cpi_program_ids,
+            ))
         .then(|| PreAccountsCollector::new_with_transaction_count(sanitized_txs.len()));
 
         if program_cache_for_tx_batch.hit_max_limit {
@@ -563,6 +572,12 @@ impl<FG: ForkGraph> TransactionBatchProcessor<FG> {
         // in the same batch may modify the same accounts. Transaction order is
         // preserved within entries written to the ledger.
         for (tx, check_result) in sanitized_txs.iter().zip(check_results) {
+            let derivation = if check_result.is_ok() {
+                config.pre_accounts_derivation
+            } else {
+                // A failed lock/check result cannot establish the pool lock barrier.
+                crate::pre_accounts_derived::PreAccountsDerivationConfig::default()
+            };
             let (validate_result, validate_fees_us) = measure_us!(match check_result {
                 Ok(tx_details) => Self::validate_transaction_nonce_and_fee_payer(
                     &mut account_loader,
@@ -594,9 +609,13 @@ impl<FG: ForkGraph> TransactionBatchProcessor<FG> {
             execute_timings
                 .saturating_add_in_place(ExecuteTimingType::CollectBalancesUs, collect_balances_us);
 
-            if let Some(program_ids) = pre_accounts_program_ids {
-                pre_accounts_collector.collect_pre_accounts(&mut account_loader, tx, program_ids);
-            }
+            pre_accounts_collector.collect_pre_accounts(
+                &mut account_loader,
+                tx,
+                pre_accounts_program_ids,
+                config.pre_accounts_cpi_program_ids,
+                &derivation,
+            );
 
             let (processing_result, single_execution_us) = measure_us!(match load_result {
                 // Unprocessable transactions always result in an error

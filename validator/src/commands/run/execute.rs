@@ -455,6 +455,8 @@ pub fn execute(
     } else {
         None
     };
+    let pre_accounts_cpi_program_ids = parse_pre_accounts_cpi_program_ids(matches)?;
+    let pre_accounts_derivation = parse_pre_accounts_derivation(matches)?;
     let starting_with_geyser_plugins: bool = on_start_geyser_plugin_config_files.is_some()
         || matches.is_present("geyser_plugin_always_enabled");
 
@@ -560,6 +562,8 @@ pub fn execute(
         },
         rpc_config: run_args.json_rpc_config,
         on_start_geyser_plugin_config_files,
+        pre_accounts_cpi_program_ids,
+        pre_accounts_derivation,
         geyser_plugin_always_enabled: matches.is_present("geyser_plugin_always_enabled"),
         rpc_addrs: value_t!(matches, "rpc_port", u16).ok().map(|rpc_port| {
             (
@@ -936,5 +940,171 @@ fn tip_manager_config_from_matches(
                 commission_bps.expect("--commission-bps argument required when validator is voting")
             },
         },
+    }
+}
+
+fn parse_pre_accounts_derivation(
+    matches: &ArgMatches,
+) -> Result<solana_core::validator::PreAccountsDerivationConfig, clap::Error> {
+    let protocols = matches.values_of("geyser_pre_accounts_derive");
+    let protocols: HashSet<_> = protocols.into_iter().flatten().collect();
+    Ok(solana_core::validator::PreAccountsDerivationConfig {
+        dlmm: protocols.contains("dlmm"),
+        whirlpool: protocols.contains("whirlpool"),
+        max_keys: value_t!(matches, "geyser_pre_accounts_derived_max_keys", usize)?,
+        max_bytes: value_t!(matches, "geyser_pre_accounts_derived_max_bytes", usize)?,
+    })
+}
+
+fn parse_pre_accounts_cpi_program_ids(
+    matches: &ArgMatches,
+) -> Result<Option<Arc<HashSet<Pubkey>>>, clap::Error> {
+    if !matches.is_present("geyser_pre_accounts_cpi_program_id") {
+        return Ok(None);
+    }
+    let ids = values_t!(matches, "geyser_pre_accounts_cpi_program_id", Pubkey)?;
+    Ok(Some(Arc::new(ids.into_iter().collect())))
+}
+
+#[cfg(test)]
+mod pre_accounts_cpi_tests {
+    use super::*;
+
+    #[test]
+    fn pre_accounts_derived_cli_defaults_repeat_limits_and_help() {
+        let defaults = crate::cli::DefaultArgs::default();
+        let app = super::super::args::add_args(clap::App::new("agave-validator"), &defaults);
+        let matches = app
+            .clone()
+            .get_matches_from_safe(["agave-validator"])
+            .expect("default CLI");
+        let config = parse_pre_accounts_derivation(&matches).expect("default policy");
+        assert_eq!(
+            config,
+            solana_core::validator::PreAccountsDerivationConfig::default()
+        );
+        let matches = app
+            .clone()
+            .get_matches_from_safe([
+                "agave-validator",
+                "--geyser-pre-accounts-derive",
+                "whirlpool",
+                "--geyser-pre-accounts-derive",
+                "whirlpool",
+                "--geyser-pre-accounts-derived-max-keys",
+                "12",
+                "--geyser-pre-accounts-derived-max-bytes",
+                "4096",
+            ])
+            .expect("repeat and explicit limits");
+        let config = parse_pre_accounts_derivation(&matches).expect("explicit policy");
+        assert!(!config.dlmm && config.whirlpool);
+        assert_eq!((config.max_keys, config.max_bytes), (12, 4096));
+        for (arg, bad) in [
+            ("--geyser-pre-accounts-derive", "unknown"),
+            ("--geyser-pre-accounts-derived-max-keys", "-1"),
+            ("--geyser-pre-accounts-derived-max-bytes", "overflow"),
+        ] {
+            assert!(
+                app.clone()
+                    .get_matches_from_safe(["agave-validator", arg, bad])
+                    .is_err()
+            );
+        }
+        let mut bytes = Vec::new();
+        app.clone()
+            .write_long_help(&mut bytes)
+            .expect("CLI help renders");
+        let help = String::from_utf8(bytes).expect("UTF-8 help");
+        assert!(help.contains("--geyser-pre-accounts-derive <PROTOCOL>..."));
+        assert!(help.contains("--geyser-pre-accounts-derived-max-keys <COUNT>"));
+        assert!(help.contains("--geyser-pre-accounts-derived-max-bytes <BYTES>"));
+        assert!(help.contains("default: empty (disabled)"));
+        assert!(help.contains("Repeat for dlmm and whirlpool"));
+        assert!(!help.contains("temporarily rejected"));
+    }
+
+    #[test]
+    fn pre_accounts_derived_cli_enables_proven_dlmm() {
+        let defaults = crate::cli::DefaultArgs::default();
+        let app = super::super::args::add_args(clap::App::new("agave-validator"), &defaults);
+        for protocols in [
+            vec!["dlmm"],
+            vec!["whirlpool", "dlmm"],
+            vec!["dlmm", "dlmm"],
+        ] {
+            let expected_whirlpool = protocols.contains(&"whirlpool");
+            let mut argv = vec!["agave-validator"];
+            for protocol in protocols {
+                argv.extend(["--geyser-pre-accounts-derive", protocol]);
+            }
+            let matches = app
+                .clone()
+                .get_matches_from_safe(argv)
+                .expect("recognized protocol values reach the startup policy parser");
+            let config = parse_pre_accounts_derivation(&matches)
+                .expect("proven DLMM policy parses without rejecting startup");
+            assert!(
+                config.dlmm,
+                "single and repeated DLMM flags enable the protocol"
+            );
+            assert_eq!(
+                config.whirlpool, expected_whirlpool,
+                "combining protocols enables both, without enabling Whirlpool implicitly"
+            );
+        }
+    }
+
+    #[test]
+    fn test_pre_accounts_cpi_cli_default_repeat_invalid_and_help() {
+        let defaults = crate::cli::DefaultArgs::default();
+        let app = super::super::args::add_args(clap::App::new("agave-validator"), &defaults);
+        let matches = app
+            .clone()
+            .get_matches_from_safe(vec!["agave-validator"])
+            .expect("default CLI parses");
+        assert!(
+            parse_pre_accounts_cpi_program_ids(&matches)
+                .expect("default policy parses")
+                .is_none()
+        );
+        let programs = [
+            "Eo7WjKq67rjJQSZxS6z3YkapzY3eMj6Xy8X5EQVn5UaB",
+            "LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo",
+            "whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc",
+            "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK",
+            "MNFSTqtC93rEfYHB6hF82sKdZpUDFWkViLByLd1k1Ms",
+        ];
+        let mut argv = vec!["agave-validator"];
+        for program in programs.iter().chain(programs.first()) {
+            argv.extend(["--geyser-pre-accounts-cpi-program-id", program]);
+        }
+        let matches = app
+            .clone()
+            .get_matches_from_safe(argv)
+            .expect("repeated CPI program flags parse");
+        let parsed = parse_pre_accounts_cpi_program_ids(&matches)
+            .expect("valid pubkeys parse")
+            .expect("explicit whitelist");
+        assert_eq!(parsed.len(), 5, "duplicates removed");
+        for program in programs {
+            assert!(parsed.contains(&program.parse().expect("valid fixture pubkey")));
+        }
+        assert!(
+            app.clone()
+                .get_matches_from_safe(vec![
+                    "agave-validator",
+                    "--geyser-pre-accounts-cpi-program-id",
+                    "invalid-pubkey"
+                ])
+                .is_err()
+        );
+        let mut help = Vec::new();
+        app.clone()
+            .write_long_help(&mut help)
+            .expect("help renders");
+        let help = String::from_utf8(help).expect("UTF-8 CLI help");
+        assert!(help.contains("--geyser-pre-accounts-cpi-program-id <PUBKEY>..."));
+        assert!(help.contains("default: empty"));
     }
 }

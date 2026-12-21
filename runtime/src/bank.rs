@@ -4114,6 +4114,9 @@ impl Bank {
                 drop_noop_transactions: true,
                 drop_bail_out_transactions: true,
                 pre_accounts_program_ids: None,
+                pre_accounts_cpi_program_ids: None,
+                pre_accounts_derivation:
+                    solana_svm::pre_accounts_derived::PreAccountsDerivationConfig::default(),
             },
         );
 
@@ -4880,6 +4883,8 @@ impl Bank {
             timings,
             log_messages_bytes_limit,
             None,
+            None,
+            solana_svm::pre_accounts_derived::PreAccountsDerivationConfig::default(),
             None::<fn(&_) -> _>,
         )
         .unwrap()
@@ -4903,10 +4908,13 @@ impl Bank {
             timings,
             log_messages_bytes_limit,
             None,
+            None,
+            solana_svm::pre_accounts_derived::PreAccountsDerivationConfig::default(),
             Some(pre_commit_callback),
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn load_execute_and_commit_transactions_with_pre_commit_callback_and_pre_accounts(
         &self,
         batch: &TransactionBatch<impl TransactionWithMeta>,
@@ -4914,6 +4922,8 @@ impl Bank {
         timings: &mut ExecuteTimings,
         log_messages_bytes_limit: Option<usize>,
         pre_accounts_program_ids: Option<&HashSet<Pubkey>>,
+        pre_accounts_cpi_program_ids: Option<&HashSet<Pubkey>>,
+        pre_accounts_derivation: solana_svm::pre_accounts_derived::PreAccountsDerivationConfig,
         pre_commit_callback: impl FnOnce(&[TransactionProcessingResult]) -> Result<()>,
     ) -> Result<(
         Vec<TransactionCommitResult>,
@@ -4926,10 +4936,13 @@ impl Bank {
             timings,
             log_messages_bytes_limit,
             pre_accounts_program_ids,
+            pre_accounts_cpi_program_ids,
+            pre_accounts_derivation,
             Some(pre_commit_callback),
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn do_load_execute_and_commit_transactions_with_pre_commit_callback(
         &self,
         batch: &TransactionBatch<impl TransactionWithMeta>,
@@ -4937,6 +4950,8 @@ impl Bank {
         timings: &mut ExecuteTimings,
         log_messages_bytes_limit: Option<usize>,
         pre_accounts_program_ids: Option<&HashSet<Pubkey>>,
+        pre_accounts_cpi_program_ids: Option<&HashSet<Pubkey>>,
+        pre_accounts_derivation: solana_svm::pre_accounts_derived::PreAccountsDerivationConfig,
         pre_commit_callback: Option<impl FnOnce(&[TransactionProcessingResult]) -> Result<()>>,
     ) -> Result<(
         Vec<TransactionCommitResult>,
@@ -4966,6 +4981,8 @@ impl Bank {
                     drop_noop_transactions: false,
                     drop_bail_out_transactions: false,
                     pre_accounts_program_ids,
+                    pre_accounts_cpi_program_ids,
+                    pre_accounts_derivation,
                 },
             )
         } else {

@@ -350,6 +350,8 @@ pub struct BankingStage {
     filter_keys: Arc<HashSet<Pubkey>>,
     priority_floor: Arc<SchedulerPriorityFloor>,
     pre_accounts_program_ids: Option<Arc<arc_swap::ArcSwap<std::collections::HashSet<Pubkey>>>>,
+    pre_accounts_cpi_program_ids: Option<Arc<std::collections::HashSet<Pubkey>>>,
+    pre_accounts_derivation: solana_svm::pre_accounts_derived::PreAccountsDerivationConfig,
     threads: FuturesUnordered<NamedTask<std::thread::Result<()>>>,
     bundle_account_locker: BundleAccountLocker,
     tip_processing_dependencies: Option<TipProcessingDependencies>,
@@ -373,6 +375,8 @@ impl BankingStage {
         replay_vote_sender: ReplayVoteSender,
         log_messages_bytes_limit: Option<usize>,
         pre_accounts_program_ids: Option<Arc<arc_swap::ArcSwap<std::collections::HashSet<Pubkey>>>>,
+        pre_accounts_cpi_program_ids: Option<Arc<std::collections::HashSet<Pubkey>>>,
+        pre_accounts_derivation: solana_svm::pre_accounts_derived::PreAccountsDerivationConfig,
         bank_forks: Arc<RwLock<BankForks>>,
         alpenglow_slot_clock: SharedAlpenglowSlotClock,
         prioritization_fee_cache: Option<Arc<PrioritizationFeeCache>>,
@@ -407,6 +411,8 @@ impl BankingStage {
             filter_keys,
             priority_floor,
             pre_accounts_program_ids,
+            pre_accounts_cpi_program_ids,
+            pre_accounts_derivation,
             threads: FuturesUnordered::default(),
             bundle_account_locker,
             tip_processing_dependencies,
@@ -592,7 +598,11 @@ impl BankingStage {
                     self.transaction_recorder.clone(),
                     self.log_messages_bytes_limit,
                 )
-                .with_pre_accounts_program_ids(self.pre_accounts_program_ids.clone()),
+                .with_pre_accounts_program_ids(self.pre_accounts_program_ids.clone())
+                .with_pre_accounts_cpi_and_derivation(
+                    self.pre_accounts_cpi_program_ids.clone(),
+                    self.pre_accounts_derivation,
+                ),
                 finished_work_sender.clone(),
                 self.poh_recorder.read().unwrap().shared_leader_state(),
             );
@@ -680,7 +690,11 @@ impl BankingStage {
                 self.transaction_recorder.clone(),
                 self.log_messages_bytes_limit,
             )
-            .with_pre_accounts_program_ids(self.pre_accounts_program_ids.clone());
+            .with_pre_accounts_program_ids(self.pre_accounts_program_ids.clone())
+            .with_pre_accounts_cpi_and_derivation(
+                self.pre_accounts_cpi_program_ids.clone(),
+                self.pre_accounts_derivation,
+            );
             let mut worker_metrics = Vec::with_capacity(num_workers);
             for index in 0..num_workers {
                 let consume_worker = ConsumeWorker::new(
@@ -870,7 +884,11 @@ mod external {
                         self.transaction_recorder.clone(),
                         self.log_messages_bytes_limit,
                     )
-                    .with_pre_accounts_program_ids(self.pre_accounts_program_ids.clone()),
+                    .with_pre_accounts_program_ids(self.pre_accounts_program_ids.clone())
+                    .with_pre_accounts_cpi_and_derivation(
+                        self.pre_accounts_cpi_program_ids.clone(),
+                        self.pre_accounts_derivation,
+                    ),
                     allocator,
                     self.poh_recorder.read().unwrap().shared_leader_state(),
                     self.bank_forks.read().unwrap().sharable_banks(),
@@ -912,7 +930,11 @@ mod external {
                         self.transaction_recorder.clone(),
                         self.log_messages_bytes_limit,
                     )
-                    .with_pre_accounts_program_ids(self.pre_accounts_program_ids.clone()),
+                    .with_pre_accounts_program_ids(self.pre_accounts_program_ids.clone())
+                    .with_pre_accounts_cpi_and_derivation(
+                        self.pre_accounts_cpi_program_ids.clone(),
+                        self.pre_accounts_derivation,
+                    ),
                     allocator,
                     self.poh_recorder.read().unwrap().shared_leader_state(),
                     self.bank_forks.read().unwrap().sharable_banks(),
@@ -1166,6 +1188,8 @@ mod tests {
             replay_vote_sender,
             None,
             None,
+            None,
+            solana_svm::pre_accounts_derived::PreAccountsDerivationConfig::default(),
             bank_forks,
             SharedAlpenglowSlotClock::default(),
             None,
@@ -1237,6 +1261,8 @@ mod tests {
             replay_vote_sender,
             None,
             None,
+            None,
+            solana_svm::pre_accounts_derived::PreAccountsDerivationConfig::default(),
             bank_forks,
             SharedAlpenglowSlotClock::default(),
             None,
@@ -1320,6 +1346,8 @@ mod tests {
             replay_vote_sender,
             None,
             None,
+            None,
+            solana_svm::pre_accounts_derived::PreAccountsDerivationConfig::default(),
             bank_forks, // keep a local-copy of bank-forks so worker threads do not lose weak access to bank-forks
             SharedAlpenglowSlotClock::default(),
             None,
@@ -1477,6 +1505,8 @@ mod tests {
                 replay_vote_sender,
                 None,
                 None,
+                None,
+                solana_svm::pre_accounts_derived::PreAccountsDerivationConfig::default(),
                 bank_forks,
                 SharedAlpenglowSlotClock::default(),
                 None,
