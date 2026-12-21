@@ -11,7 +11,6 @@ use {
         transaction_notifier::TransactionNotifierImpl,
     },
     agave_geyser_plugin_host::GeyserPluginHost,
-    arc_swap::ArcSwap,
     crossbeam_channel::Receiver,
     log::*,
     solana_accounts_db::accounts_update_notifier_interface::AccountsUpdateNotifier,
@@ -37,6 +36,17 @@ use {
     },
     thiserror::Error,
 };
+
+pub use arc_swap::ArcSwap;
+
+/// Select the pre-accounts program ID registry from a Geyser plugin service:
+/// prefer the shared dynamic `ArcSwap` registry, otherwise wrap a non-empty static set.
+pub fn select_pre_accounts_program_ids(
+    shared: Option<Arc<ArcSwap<HashSet<Pubkey>>>>,
+    static_ids: HashSet<Pubkey>,
+) -> Option<Arc<ArcSwap<HashSet<Pubkey>>>> {
+    shared.or_else(|| (!static_ids.is_empty()).then(|| Arc::new(ArcSwap::from_pointee(static_ids))))
+}
 
 // How long to sleep between Arc::try_unwrap attempts
 pub(crate) const ARC_TRY_UNWRAP_ATTEMPT_SLEEP_DURATION: Duration = Duration::from_millis(5);
@@ -243,6 +253,13 @@ impl GeyserPluginService {
 
     pub fn get_pre_accounts_program_ids_shared(&self) -> Option<Arc<ArcSwap<HashSet<Pubkey>>>> {
         self.plugin_manager.load().pre_accounts_program_ids_shared()
+    }
+
+    pub fn get_resolved_pre_accounts_program_ids(&self) -> Option<Arc<ArcSwap<HashSet<Pubkey>>>> {
+        select_pre_accounts_program_ids(
+            self.get_pre_accounts_program_ids_shared(),
+            self.get_pre_accounts_program_ids(),
+        )
     }
 
     pub fn join(self) -> thread::Result<()> {
