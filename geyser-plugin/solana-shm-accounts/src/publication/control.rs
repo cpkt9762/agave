@@ -1,6 +1,6 @@
 //! Control region mmap (`LSBCTRL2`) and local Unix `SOCK_STREAM` IPC / Pin protocol (§2.1.1, §2.1.7, §2.2.2).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
@@ -1057,6 +1057,8 @@ pub(crate) struct PublishRegistryState {
     pub active_readers: usize,
     pub next_pin_id: u64,
     pub active_pins: HashMap<u64, (u64, u64)>, // pin_id -> (session_id, generation)
+    pub(crate) session_streams: HashMap<u64, UnixStream>,
+    pub(crate) closed_sessions: HashSet<u64>,
 }
 
 impl PublishRegistryState {
@@ -1077,6 +1079,8 @@ impl PublishRegistryState {
             active_readers: 0,
             next_pin_id: 1,
             active_pins: HashMap::new(),
+            session_streams: HashMap::new(),
+            closed_sessions: HashSet::new(),
         }
     }
 
@@ -1234,13 +1238,17 @@ fn handle_pin_connection(
         Err(_) => return,
     }
 
-    // Enforce reader count limit.
+    // Enforce reader count limit and register stream handle for targeted session shutdown.
+    let cloned_for_registry = stream.try_clone().ok();
     let admitted_reader = match registry.lock() {
         Ok(mut guard) => {
             if (guard.active_readers as u64) >= guard.limits.readers {
                 false
             } else {
                 guard.active_readers += 1;
+                if let Some(cloned) = cloned_for_registry {
+                    guard.session_streams.insert(session_id, cloned);
+                }
                 true
             }
         }
@@ -1258,6 +1266,11 @@ fn handle_pin_connection(
     let mut session_pins: Vec<u64> = Vec::new();
 
     while !shutdown.load(Ordering::Acquire) {
+        if let Ok(guard) = registry.lock()
+            && guard.closed_sessions.contains(&session_id)
+        {
+            break;
+        }
         let (hdr, payload) = match read_ipc_frame_idle_tolerant(&mut stream, max_frame_bytes) {
             Ok(Some(frame)) => frame,
             Ok(None) => continue,
@@ -1560,8 +1573,97 @@ fn handle_pin_connection(
 
     if let Ok(mut guard) = registry.lock() {
         guard.release_session_pins(session_id);
+        guard.session_streams.remove(&session_id);
+        guard.closed_sessions.remove(&session_id);
         guard.active_readers = guard.active_readers.saturating_sub(1);
     }
+}
+
+/// Non-blocking socket peer-liveness probe shared by [`PinClient`] and
+/// [`SourceHealthHandle`](crate::publication::reader::SourceHealthHandle) (P1-09).
+///
+/// Owns a duplicated [`UnixStream`] descriptor so liveness checks never suffer fd reuse and
+/// never contend on the [`PinClient`] IPC mutex.
+#[derive(Debug)]
+pub struct PeerHealthProbe {
+    stream: UnixStream,
+    session_alive: Arc<AtomicBool>,
+}
+
+impl PeerHealthProbe {
+    /// Probes the underlying Unix socket without consuming queued bytes and updates the shared
+    /// `session_alive` flag when peer disconnect, reset, or hangup is observed.
+    #[must_use]
+    pub fn poll_alive(&self) -> bool {
+        poll_socket_peer_alive(&self.stream, &self.session_alive)
+    }
+
+    /// Creates an independent handle probing the same underlying Unix socket and liveness flag.
+    pub fn try_clone(&self) -> Result<Self, PublicationError> {
+        Ok(Self {
+            stream: self.stream.try_clone()?,
+            session_alive: Arc::clone(&self.session_alive),
+        })
+    }
+}
+
+fn poll_socket_peer_alive(stream: &UnixStream, session_alive: &AtomicBool) -> bool {
+    if !session_alive.load(Ordering::Acquire) {
+        return false;
+    }
+    let mut pfd = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
+        revents: 0,
+    };
+    let mut rc;
+    let mut attempts = 0u8;
+    loop {
+        // SAFETY: `pfd` points to a single valid `libc::pollfd` for the live owned `UnixStream` fd.
+        rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+        if rc < 0
+            && std::io::Error::last_os_error().kind() == ErrorKind::Interrupted
+            && attempts < 2
+        {
+            attempts += 1;
+            continue;
+        }
+        break;
+    }
+    if rc < 0 {
+        session_alive.store(false, Ordering::Release);
+        return false;
+    }
+    if rc > 0 {
+        if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+            session_alive.store(false, Ordering::Release);
+            return false;
+        }
+        if (pfd.revents & libc::POLLIN) != 0 {
+            let mut byte = [0u8; 1];
+            // SAFETY: `MSG_PEEK | MSG_DONTWAIT` inspects readiness without removing bytes from the stream.
+            let peeked = unsafe {
+                libc::recv(
+                    stream.as_raw_fd(),
+                    byte.as_mut_ptr().cast::<libc::c_void>(),
+                    1,
+                    libc::MSG_PEEK | libc::MSG_DONTWAIT,
+                )
+            };
+            if peeked == 0 {
+                session_alive.store(false, Ordering::Release);
+                return false;
+            }
+            if peeked < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() != ErrorKind::WouldBlock && err.kind() != ErrorKind::Interrupted {
+                    session_alive.store(false, Ordering::Release);
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 /// Client side of the local Unix `SOCK_STREAM` Pin protocol (§2.1.7, §2.2.2).
@@ -1639,6 +1741,14 @@ impl PinClient {
     #[must_use]
     pub fn session_alive_handle(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.session_alive)
+    }
+
+    /// Creates a [`PeerHealthProbe`] bound to this client's socket and liveness state.
+    pub fn peer_health_probe(&self) -> Result<PeerHealthProbe, PublicationError> {
+        Ok(PeerHealthProbe {
+            stream: self.stream.try_clone()?,
+            session_alive: Arc::clone(&self.session_alive),
+        })
     }
 
     /// Requests a pin lease on `generation` for `coverage_epoch`.
@@ -1788,43 +1898,7 @@ impl PinClient {
     /// Checks whether the underlying Unix socket peer has disconnected without consuming bytes.
     #[must_use]
     pub fn poll_peer_alive(&self) -> bool {
-        if !self.session_alive.load(Ordering::Acquire) {
-            return false;
-        }
-        let mut pfd = libc::pollfd {
-            fd: self.stream.as_raw_fd(),
-            events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
-            revents: 0,
-        };
-        // SAFETY: `pfd` points to a single valid `libc::pollfd` for the open Unix socket fd.
-        let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
-        if rc < 0 {
-            self.session_alive.store(false, Ordering::Release);
-            return false;
-        }
-        if rc > 0 {
-            if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
-                self.session_alive.store(false, Ordering::Release);
-                return false;
-            }
-            if (pfd.revents & libc::POLLIN) != 0 {
-                let mut byte = [0u8; 1];
-                // SAFETY: `MSG_PEEK | MSG_DONTWAIT` inspects readiness without removing bytes from the stream.
-                let peeked = unsafe {
-                    libc::recv(
-                        self.stream.as_raw_fd(),
-                        byte.as_mut_ptr().cast::<libc::c_void>(),
-                        1,
-                        libc::MSG_PEEK | libc::MSG_DONTWAIT,
-                    )
-                };
-                if peeked == 0 {
-                    self.session_alive.store(false, Ordering::Release);
-                    return false;
-                }
-            }
-        }
-        true
+        poll_socket_peer_alive(&self.stream, &self.session_alive)
     }
 }
 

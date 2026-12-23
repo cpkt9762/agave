@@ -388,6 +388,37 @@ impl PublicationWriter {
         Ok(guard.retained.get(&generation).map_or(0, |desc| desc.pin_count))
     }
 
+    /// Closes a single active reader session on the server side without invalidating the
+    /// coverage epoch or disturbing other connected readers (test helper for P1-09).
+    #[cfg(test)]
+    pub(crate) fn close_reader_session_for_test(
+        &self,
+        session_id: u64,
+    ) -> Result<bool, PublicationError> {
+        let mut guard = self.registry.lock().map_err(|_| PublicationError::SourceUnhealthy {
+            reason: "publish registry mutex poisoned",
+        })?;
+        if let Some(stream) = guard.session_streams.remove(&session_id) {
+            guard.closed_sessions.insert(session_id);
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+            drop(stream);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Returns sorted currently connected reader session IDs (test helper for P1-09).
+    #[cfg(test)]
+    pub(crate) fn active_reader_session_ids_for_test(&self) -> Result<Vec<u64>, PublicationError> {
+        let guard = self.registry.lock().map_err(|_| PublicationError::SourceUnhealthy {
+            reason: "publish registry mutex poisoned",
+        })?;
+        let mut ids: Vec<u64> = guard.session_streams.keys().copied().collect();
+        ids.sort_unstable();
+        Ok(ids)
+    }
+
     fn check_publish_preconditions(
         &self,
         guard: &PublishRegistryState,

@@ -11,7 +11,7 @@ pub mod writer;
 pub use codec::{CompletionEvidence, PublicationCodec, PublicationEvidence, ValidatedPage};
 pub use control::{
     ControlRegionReader, ControlRegionWriter, ControlSnapshot, FileIdentity, IpcFrameHeader,
-    PinAck, PinClient, current_euid, monotonic_now_ns,
+    PeerHealthProbe, PinAck, PinClient, current_euid, monotonic_now_ns,
 };
 pub use error::{Invalidation, IpcErrorCode, PublicationError, SnapshotError};
 pub use identity::{

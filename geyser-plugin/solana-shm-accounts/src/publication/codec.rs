@@ -184,6 +184,34 @@ impl ValidatedPage {
     pub const fn file_len(&self) -> u64 {
         self.header.file_len
     }
+
+    /// Moves validated fields out without cloning account byte buffers.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn into_snapshot_parts(
+        self,
+    ) -> (
+        PublicationIdentity,
+        PublicationRecord,
+        SourceRecord,
+        CoverageRecord,
+        BankRecord,
+        CompletionRecord,
+        FrozenClock,
+        u64,
+        Vec<OwnedAccountRecord>,
+    ) {
+        (
+            self.identity,
+            self.publication,
+            self.source,
+            self.coverage,
+            self.bank,
+            self.completion,
+            self.clock,
+            self.header.file_len,
+            self.accounts,
+        )
+    }
 }
 
 /// Stateless, zero-I/O codec for `lsb-shm-v2.0` binary records and full generation pages.
