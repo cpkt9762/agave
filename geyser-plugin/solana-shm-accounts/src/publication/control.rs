@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use memmap2::{Mmap, MmapMut};
+use memmap2::{MmapOptions, MmapRaw};
 
 use crate::publication::codec::{
     decode_limits, decode_source, encode_source, is_all_zero, read_array, read_u16, read_u32,
@@ -25,6 +25,14 @@ use crate::publication::layout::{
     HARD_LIMIT_MANIFEST_KEYS, IPC_ERROR_OPCODE, IPC_HEADER_LEN, IPC_MAGIC,
     IPC_MAX_ERROR_DETAIL_LEN, IpcOpcode, LIMITS_RECORD_LEN, Limits, SOURCE_RECORD_LEN,
     WATERMARK_OFFSET, WATERMARK_STRIDE, align4096, u64_to_usize, usize_to_u32, usize_to_u64,
+};
+
+#[cfg(not(all(target_has_atomic = "64", target_endian = "little")))]
+compile_error!("lsb-shm-v2.0 control region requires little-endian 64-bit lock-free atomics");
+
+const _: () = {
+    assert!(std::mem::size_of::<AtomicU64>() == 8);
+    assert!(std::mem::align_of::<AtomicU64>() == 8);
 };
 
 const CTRL_OFFSET_LATEST_GENERATION: usize = 64;
@@ -247,9 +255,12 @@ pub fn peer_effective_uid(stream: &UnixStream) -> Result<u32, PublicationError> 
 // ---------------------------------------------------------------------------
 
 /// Writable handle to a single coverage epoch's `control.shm`.
+///
+/// Uses [`MmapRaw`] so no `&[u8]` / `&mut [u8]` slice ever aliases the concurrently mutated
+/// atomic slots in the `MAP_SHARED` mapping.
 #[derive(Debug)]
 pub struct ControlRegionWriter {
-    mmap: MmapMut,
+    mmap: MmapRaw,
     path: PathBuf,
     file_identity: FileIdentity,
     source_uuid: [u8; 16],
@@ -300,29 +311,51 @@ impl ControlRegionWriter {
         let total_len = align4096(raw_len)?;
 
         let (file, file_identity) = create_new_private_file(path, total_len)?;
-        // SAFETY: `file` is a freshly created regular file of exact length `total_len`, exclusively initialized here before sharing.
-        let mut mmap = unsafe { MmapMut::map_mut(&file)? };
-        mmap.fill(0);
+        let mmap = MmapRaw::map_raw(&file)?;
+        if mmap.len() as u64 != total_len {
+            return Err(PublicationError::InvalidLength {
+                section: "control_mmap",
+                expected: total_len,
+                actual: mmap.len() as u64,
+            });
+        }
 
-        // Fixed header fields.
+        let base_ptr = mmap.as_mut_ptr();
+        let mmap_len = mmap.len();
+        // SAFETY: `file` was just created exclusively via `O_CREAT | O_EXCL | O_NOFOLLOW` with exact
+        // length `total_len` and has not yet been published to any other thread or process.
+        // Zeroing via `write_bytes` initializes every header, atomic, watermark, and padding byte
+        // without creating a `&mut [u8]` reference over the shared mapping.
+        unsafe {
+            std::ptr::write_bytes(base_ptr, 0, mmap_len);
+        }
+
+        // Fixed immutable header fields (never mutated again after construction).
         let sid = schema_id();
         let key_count_u32 = usize_to_u32(keys.len(), "control_key_count")?;
-        mmap[0..8].copy_from_slice(&CTRL_MAGIC);
-        mmap[8..10].copy_from_slice(&FORMAT_MAJOR.to_le_bytes());
-        mmap[10..12].copy_from_slice(&FORMAT_MINOR.to_le_bytes());
-        mmap[12..16].copy_from_slice(&(CTRL_HEADER_LEN as u32).to_le_bytes());
-        mmap[16..32].copy_from_slice(&source_uuid);
-        mmap[32..64].copy_from_slice(&sid);
-        mmap[128..132].copy_from_slice(&key_count_u32.to_le_bytes());
-        mmap[132..136].copy_from_slice(&(WATERMARK_STRIDE as u32).to_le_bytes());
-        mmap[136..144].copy_from_slice(&WATERMARK_OFFSET.to_le_bytes());
-        mmap[144..160].copy_from_slice(&os_boot_id);
-        mmap[160..192].copy_from_slice(&manifest_digest);
+        // SAFETY: Exclusive initialization before publication; all offsets and lengths are statically
+        // within `CTRL_HEADER_LEN <= mmap_len` and do not overlap the atomic region `[64..128)`.
+        unsafe {
+            write_raw_bytes(base_ptr, mmap_len, 0, &CTRL_MAGIC);
+            write_raw_bytes(base_ptr, mmap_len, 8, &FORMAT_MAJOR.to_le_bytes());
+            write_raw_bytes(base_ptr, mmap_len, 10, &FORMAT_MINOR.to_le_bytes());
+            write_raw_bytes(base_ptr, mmap_len, 12, &(CTRL_HEADER_LEN as u32).to_le_bytes());
+            write_raw_bytes(base_ptr, mmap_len, 16, &source_uuid);
+            write_raw_bytes(base_ptr, mmap_len, 32, &sid);
+            write_raw_bytes(base_ptr, mmap_len, 128, &key_count_u32.to_le_bytes());
+            write_raw_bytes(base_ptr, mmap_len, 132, &(WATERMARK_STRIDE as u32).to_le_bytes());
+            write_raw_bytes(base_ptr, mmap_len, 136, &WATERMARK_OFFSET.to_le_bytes());
+            write_raw_bytes(base_ptr, mmap_len, 144, &os_boot_id);
+            write_raw_bytes(base_ptr, mmap_len, 160, &manifest_digest);
+        }
 
-        // Populate immutable sorted watermark keys.
+        // Populate immutable sorted watermark keys (`[base..base+32)` per entry).
         for (i, key) in keys.iter().enumerate() {
             let base = CTRL_HEADER_LEN + i * WATERMARK_STRIDE;
-            mmap[base..base + 32].copy_from_slice(key);
+            // SAFETY: `i < keys.len()`, so `base + 32 <= mmap_len`, exclusively initialized here.
+            unsafe {
+                write_raw_bytes(base_ptr, mmap_len, base, key);
+            }
         }
 
         let writer = Self {
@@ -413,7 +446,13 @@ impl ControlRegionWriter {
         self.atomic_u64(CTRL_OFFSET_HEARTBEAT_MONO_NS).store(mono_ns, Ordering::Release);
     }
 
-    /// Updates a tracked key's observed ingress sequence and global high-water marks (`Release`).
+    /// Monotonically advances a tracked key's observed ingress sequence and global high-water
+    /// marks (`AcqRel`).
+    ///
+    /// Uses `fetch_max` on the per-key watermark before advancing `ingress_high_seq` so
+    /// out-of-order concurrent callbacks for the same key can never regress the watermark, and
+    /// any reader observing `ingress_high_seq >= ingress_seq` via `Acquire` is guaranteed to
+    /// observe `observed_seq >= ingress_seq`.
     pub fn update_watermark(
         &self,
         key: &[u8; 32],
@@ -425,29 +464,34 @@ impl ControlRegionWriter {
             .binary_search(key)
             .map_err(|_| PublicationError::MissingManifestKey { key: *key })?;
         let wm_seq_off = CTRL_HEADER_LEN + idx * WATERMARK_STRIDE + 32;
-        self.atomic_u64(wm_seq_off).store(ingress_seq, Ordering::Release);
-        self.atomic_u64(CTRL_OFFSET_INGRESS_HIGH_SEQ).fetch_max(ingress_seq, Ordering::AcqRel);
+        self.atomic_u64(wm_seq_off).fetch_max(ingress_seq, Ordering::AcqRel);
         self.atomic_u64(CTRL_OFFSET_CALLBACK_SLOT_HIGH_WATER)
             .fetch_max(callback_slot, Ordering::AcqRel);
+        self.atomic_u64(CTRL_OFFSET_INGRESS_HIGH_SEQ).fetch_max(ingress_seq, Ordering::AcqRel);
         Ok(())
     }
 
     /// Reads an `Acquire` snapshot of control-area atomics.
     #[must_use]
     pub fn read_snapshot(&self) -> ControlSnapshot {
-        read_control_snapshot_from_bytes(&self.mmap)
+        read_control_snapshot_from_raw(self.mmap.as_ptr(), self.mmap.len())
     }
 
     fn atomic_u64(&self, offset: usize) -> &AtomicU64 {
-        // SAFETY: `mmap` is page-aligned (4096B) and all callers pass 8-byte aligned offsets within bounds.
-        unsafe { atomic_u64_at(&self.mmap, offset) }
+        // SAFETY: `self.mmap` is a writable `MAP_SHARED` `MmapRaw` (page-aligned, fixed length,
+        // never aliased by `&[u8]` / `&mut [u8]`). All callers pass 8-byte aligned atomic slot
+        // offsets within `self.mmap.len()`.
+        unsafe { atomic_u64_mut_at(self.mmap.as_mut_ptr(), self.mmap.len(), offset) }
     }
 }
 
 /// Read-only mmap handle to a coverage epoch's `control.shm`.
+///
+/// Uses a read-only [`MmapRaw`] so no `&[u8]` slice ever aliases the concurrently updated atomic
+/// fields of the `MAP_SHARED` control region.
 #[derive(Debug)]
 pub struct ControlRegionReader {
-    mmap: Mmap,
+    mmap: MmapRaw,
     path: PathBuf,
     file_identity: FileIdentity,
     source_uuid: [u8; 16],
@@ -479,8 +523,7 @@ impl ControlRegionReader {
             });
         }
 
-        // SAFETY: `file` is a regular file of validated length >= 4096; only the fixed header and AtomicU64 fields are read.
-        let mmap = unsafe { Mmap::map(&file)? };
+        let mmap = MmapOptions::new().map_raw_read_only(&file)?;
         if mmap.len() as u64 != file_identity.len {
             return Err(PublicationError::InvalidLength {
                 section: "control_mmap",
@@ -489,19 +532,33 @@ impl ControlRegionReader {
             });
         }
 
-        let magic = read_array::<8>(&mmap, 0)?;
-        let major = read_u16(&mmap, 8)?;
-        let minor = read_u16(&mmap, 10)?;
+        let base_ptr = mmap.as_ptr();
+        let mmap_len = mmap.len();
+
+        // Copy only strictly immutable header prefixes/suffixes (`[0..64)` and `[128..192)`),
+        // never forming a `&[u8]` over the concurrently updated atomic region `[64..128)`.
+        let mut head_prefix = [0u8; 64];
+        let mut head_meta = [0u8; 64];
+        // SAFETY: `mmap_len >= CTRL_HEADER_LEN (4096)`; ranges `[0..64)` and `[128..192)` are
+        // written once before file publication and never mutated afterward.
+        unsafe {
+            copy_raw_bytes(base_ptr, mmap_len, 0, &mut head_prefix);
+            copy_raw_bytes(base_ptr, mmap_len, 128, &mut head_meta);
+        }
+
+        let magic = read_array::<8>(&head_prefix, 0)?;
+        let major = read_u16(&head_prefix, 8)?;
+        let minor = read_u16(&head_prefix, 10)?;
         if magic != CTRL_MAGIC || major != FORMAT_MAJOR || minor != FORMAT_MINOR {
             return Err(PublicationError::UnsupportedFormat { magic, major, minor });
         }
 
-        let header_len = read_u32(&mmap, 12)?;
+        let header_len = read_u32(&head_prefix, 12)?;
         if header_len != CTRL_HEADER_LEN as u32 {
             return Err(PublicationError::InvalidHeaderField { field: "control_header_len" });
         }
-        let source_uuid = read_array::<16>(&mmap, 16)?;
-        let actual_schema = read_array::<32>(&mmap, 32)?;
+        let source_uuid = read_array::<16>(&head_prefix, 16)?;
+        let actual_schema = read_array::<32>(&head_prefix, 32)?;
         let expected_schema = schema_id();
         if actual_schema != expected_schema {
             return Err(PublicationError::UnsupportedSchema {
@@ -510,9 +567,9 @@ impl ControlRegionReader {
             });
         }
 
-        let key_count = read_u32(&mmap, 128)?;
-        let wm_stride = read_u32(&mmap, 132)?;
-        let wm_offset = read_u64(&mmap, 136)?;
+        let key_count = read_u32(&head_meta, 0)?;
+        let wm_stride = read_u32(&head_meta, 4)?;
+        let wm_offset = read_u64(&head_meta, 8)?;
         if wm_stride != WATERMARK_STRIDE as u32 || wm_offset != WATERMARK_OFFSET {
             return Err(PublicationError::InvalidHeaderField { field: "watermark_layout" });
         }
@@ -524,9 +581,10 @@ impl ControlRegionReader {
             });
         }
 
-        let os_boot_id = read_array::<16>(&mmap, 144)?;
-        let manifest_digest = read_array::<32>(&mmap, 160)?;
-        if !is_all_zero(&mmap[192..CTRL_HEADER_LEN]) {
+        let os_boot_id = read_array::<16>(&head_meta, 16)?;
+        let manifest_digest = read_array::<32>(&head_meta, 32)?;
+        // SAFETY: `[192..CTRL_HEADER_LEN)` is immutable reserved zero space within `mmap_len`.
+        if !unsafe { raw_range_is_all_zero(base_ptr, mmap_len, 192, CTRL_HEADER_LEN - 192) } {
             return Err(PublicationError::NonZeroReserved { section: "control_header" });
         }
 
@@ -546,12 +604,22 @@ impl ControlRegionReader {
         }
 
         let count = key_count as usize;
-        let mut keys = Vec::with_capacity(count);
+        let mut keys = Vec::new();
+        keys.try_reserve_exact(count).map_err(|_| PublicationError::ResourceLimit {
+            resource: "control_keys_alloc",
+            current: count as u64,
+            limit: HARD_LIMIT_MANIFEST_KEYS,
+        })?;
         for i in 0..count {
             let base = CTRL_HEADER_LEN + i * WATERMARK_STRIDE;
-            let key = read_array::<32>(&mmap, base)?;
-            if !is_all_zero(&mmap[base + 40..base + WATERMARK_STRIDE]) {
-                return Err(PublicationError::NonZeroReserved { section: "control_watermark" });
+            let mut key = [0u8; 32];
+            // SAFETY: `[base..base+32)` and `[base+40..base+64)` are immutable per-watermark
+            // fields (skipping the atomic `observed_seq` at `[base+32..base+40)`) within `mmap_len`.
+            unsafe {
+                copy_raw_bytes(base_ptr, mmap_len, base, &mut key);
+                if !raw_range_is_all_zero(base_ptr, mmap_len, base + 40, WATERMARK_STRIDE - 40) {
+                    return Err(PublicationError::NonZeroReserved { section: "control_watermark" });
+                }
             }
             if i > 0 {
                 if keys[i - 1] == key {
@@ -565,7 +633,10 @@ impl ControlRegionReader {
         }
 
         let data_end_usize = u64_to_usize(data_end, "control_data_end")?;
-        if !is_all_zero(&mmap[data_end_usize..]) {
+        // SAFETY: `[data_end_usize..mmap_len)` is immutable tail zero padding within `mmap_len`.
+        if !unsafe {
+            raw_range_is_all_zero(base_ptr, mmap_len, data_end_usize, mmap_len - data_end_usize)
+        } {
             return Err(PublicationError::NonZeroPadding { section: "control_tail" });
         }
 
@@ -627,7 +698,7 @@ impl ControlRegionReader {
     /// Reads an `Acquire` snapshot of the control region's atomic fields.
     #[must_use]
     pub fn read_snapshot(&self) -> ControlSnapshot {
-        read_control_snapshot_from_bytes(&self.mmap)
+        read_control_snapshot_from_raw(self.mmap.as_ptr(), self.mmap.len())
     }
 
     /// Reads the `Acquire` observed ingress sequence for a manifest key.
@@ -635,15 +706,19 @@ impl ControlRegionReader {
     pub fn read_key_observed_seq(&self, key: &[u8; 32]) -> Option<u64> {
         let idx = self.keys.binary_search(key).ok()?;
         let off = CTRL_HEADER_LEN + idx * WATERMARK_STRIDE + 32;
-        // SAFETY: `off` is 8-byte aligned and guaranteed inside `self.mmap` because `idx < self.keys.len()`.
-        Some(unsafe { atomic_u64_at(&self.mmap, off) }.load(Ordering::Acquire))
+        // SAFETY: `self.mmap` is a page-aligned `MAP_SHARED` read-only mapping of validated length;
+        // `off` is 8-byte aligned and `< self.mmap.len()` because `idx < self.keys.len()`.
+        // Only an `Acquire` atomic load is executed on the `PROT_READ` mapping.
+        Some(unsafe { atomic_load_acquire_at(self.mmap.as_ptr(), self.mmap.len(), off) })
     }
 }
 
-fn read_control_snapshot_from_bytes(bytes: &[u8]) -> ControlSnapshot {
+fn read_control_snapshot_from_raw(base: *const u8, len: usize) -> ControlSnapshot {
     let load_at = |offset: usize| -> u64 {
-        // SAFETY: `bytes` is a page-aligned control mmap of length >= 4096 and all CTRL_OFFSET_* constants are 8-byte aligned and < 128.
-        unsafe { atomic_u64_at(bytes, offset) }.load(Ordering::Acquire)
+        // SAFETY: `base` is a page-aligned `MmapRaw` mapping of length >= 4096 and all
+        // `CTRL_OFFSET_*` constants are 8-byte aligned within `[64..128)`. Only atomic `Acquire`
+        // loads are performed, never writes or `&[u8]` aliasing.
+        unsafe { atomic_load_acquire_at(base, len, offset) }
     };
     let state_raw = load_at(CTRL_OFFSET_STATE);
     let revocation_epoch = load_at(CTRL_OFFSET_REVOCATION_EPOCH);
@@ -667,13 +742,76 @@ fn read_control_snapshot_from_bytes(bytes: &[u8]) -> ControlSnapshot {
 }
 
 /// # Safety
-/// `bytes.as_ptr()` must be at least 8-byte aligned, `offset` must be a multiple of 8,
-/// and `offset + 8 <= bytes.len()`.
-unsafe fn atomic_u64_at(bytes: &[u8], offset: usize) -> &AtomicU64 {
+/// - `base` must point to a writable, page-aligned `MAP_SHARED` `MmapRaw` mapping of `len` bytes
+///   that remains live and un-truncated for the lifetime `'a`.
+/// - `offset` must be a multiple of 8 with `offset + 8 <= len`.
+/// - The 8 bytes at `base.add(offset)` must be initialized and accessed exclusively via 64-bit
+///   atomic operations across all threads and processes (no `&[u8]` / `&mut [u8]` aliasing).
+unsafe fn atomic_u64_mut_at<'a>(base: *mut u8, len: usize, offset: usize) -> &'a AtomicU64 {
     debug_assert!(offset.is_multiple_of(8));
-    debug_assert!(offset + 8 <= bytes.len());
-    // SAFETY: Caller guarantees alignment and bounds; `AtomicU64` has the same size and alignment as `u64`.
-    unsafe { &*(bytes.as_ptr().add(offset).cast::<AtomicU64>()) }
+    debug_assert!(offset.checked_add(8).is_some_and(|end| end <= len));
+    debug_assert!((base as usize).is_multiple_of(std::mem::align_of::<AtomicU64>()));
+    // SAFETY: Caller upholds alignment, bounds, lifetime, writable provenance (`MmapRaw::as_mut_ptr`),
+    // and exclusive atomic access over this slot (`AtomicU64` wraps `UnsafeCell<u64>`).
+    // Hardware lock-free 64-bit atomics are statically enforced at crate compile time, making
+    // cross-process `MAP_SHARED` synchronization well-defined on little-endian x86_64/AArch64.
+    unsafe { AtomicU64::from_ptr(base.add(offset).cast::<u64>()) }
+}
+
+/// # Safety
+/// - `base` must point to a readable, page-aligned `MAP_SHARED` `MmapRaw` mapping of `len` bytes
+///   that remains live and un-truncated during this call.
+/// - `offset` must be a multiple of 8 with `offset + 8 <= len`.
+/// - The 8 bytes at `base.add(offset)` must be initialized and accessed exclusively via 64-bit
+///   atomic operations across all threads and processes (never via `&[u8]`).
+/// - Only an atomic `load` is performed, so calling on a `PROT_READ` mapping is sound and will
+///   never attempt a write.
+unsafe fn atomic_load_acquire_at(base: *const u8, len: usize, offset: usize) -> u64 {
+    debug_assert!(offset.is_multiple_of(8));
+    debug_assert!(offset.checked_add(8).is_some_and(|end| end <= len));
+    debug_assert!((base as usize).is_multiple_of(std::mem::align_of::<AtomicU64>()));
+    // SAFETY: `base` originates directly from `MmapRaw::as_ptr()` (never from `&[u8]`), meets
+    // `AtomicU64` size/alignment and bounds, and only executes an `Acquire` load.
+    unsafe { AtomicU64::from_ptr(base.add(offset).cast::<u64>().cast_mut()) }
+        .load(Ordering::Acquire)
+}
+
+/// # Safety
+/// `base` must point to an exclusively initialized writable mapping of `len` bytes, and
+/// `offset + src.len() <= len`.
+unsafe fn write_raw_bytes(base: *mut u8, len: usize, offset: usize, src: &[u8]) {
+    debug_assert!(offset.checked_add(src.len()).is_some_and(|end| end <= len));
+    // SAFETY: Bounds checked by caller; exclusive write during `ControlRegionWriter::create_new`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(src.as_ptr(), base.add(offset), src.len());
+    }
+}
+
+/// # Safety
+/// `base` must point to a readable mapping of `len` bytes, `offset + dst.len() <= len`, and the
+/// byte range `[offset..offset+dst.len())` must be immutable (never concurrently written).
+unsafe fn copy_raw_bytes(base: *const u8, len: usize, offset: usize, dst: &mut [u8]) {
+    debug_assert!(offset.checked_add(dst.len()).is_some_and(|end| end <= len));
+    // SAFETY: Bounds and immutability of this static header/key slice guaranteed by caller.
+    unsafe {
+        std::ptr::copy_nonoverlapping(base.add(offset), dst.as_mut_ptr(), dst.len());
+    }
+}
+
+/// # Safety
+/// `base` must point to a readable mapping of `len` bytes, `offset + count <= len`, and the
+/// byte range `[offset..offset+count)` must be immutable (never concurrently written).
+unsafe fn raw_range_is_all_zero(base: *const u8, len: usize, offset: usize, count: usize) -> bool {
+    debug_assert!(offset.checked_add(count).is_some_and(|end| end <= len));
+    let mut i = 0;
+    while i < count {
+        // SAFETY: `offset + i < len` and the target reserved/padding range is immutable.
+        if unsafe { *base.add(offset + i) } != 0 {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 // ---------------------------------------------------------------------------
@@ -795,7 +933,11 @@ fn read_ipc_frame_idle_tolerant(
             )));
         }
         Ok(n) => n,
-        Err(err) if err.kind() == ErrorKind::WouldBlock || err.kind() == ErrorKind::TimedOut => {
+        Err(err)
+            if err.kind() == ErrorKind::WouldBlock
+                || err.kind() == ErrorKind::TimedOut
+                || err.kind() == ErrorKind::Interrupted =>
+        {
             return Ok(None);
         }
         Err(err) => return Err(PublicationError::Io(err)),
@@ -805,7 +947,13 @@ fn read_ipc_frame_idle_tolerant(
     }
     let header = IpcFrameHeader::decode(&hdr_buf, max_frame_bytes)?;
     let payload_len = u64_to_usize(header.payload_len, "ipc_read_payload_len")?;
-    let mut payload = vec![0u8; payload_len];
+    let mut payload = Vec::new();
+    payload.try_reserve_exact(payload_len).map_err(|_| PublicationError::ResourceLimit {
+        resource: "ipc_payload_alloc",
+        current: header.payload_len,
+        limit: max_frame_bytes,
+    })?;
+    payload.resize(payload_len, 0);
     if payload_len > 0 {
         stream.read_exact(&mut payload)?;
     }
@@ -821,7 +969,13 @@ pub fn read_ipc_frame(
     stream.read_exact(&mut hdr_buf)?;
     let header = IpcFrameHeader::decode(&hdr_buf, max_frame_bytes)?;
     let payload_len = u64_to_usize(header.payload_len, "ipc_read_payload_len")?;
-    let mut payload = vec![0u8; payload_len];
+    let mut payload = Vec::new();
+    payload.try_reserve_exact(payload_len).map_err(|_| PublicationError::ResourceLimit {
+        resource: "ipc_payload_alloc",
+        current: header.payload_len,
+        limit: max_frame_bytes,
+    })?;
+    payload.resize(payload_len, 0);
     if payload_len > 0 {
         stream.read_exact(&mut payload)?;
     }
@@ -927,6 +1081,9 @@ impl PublishRegistryState {
     }
 
     /// Reclaims old unpinned generations that are not the current `latest_generation`.
+    ///
+    /// Refunds `retained_shm_bytes` and removes the descriptor only after `remove_file` succeeds
+    /// (or reports `NotFound`), so a failed unlink never undercounts retained `/dev/shm` usage.
     pub(crate) fn reclaim_unpinned_old(&mut self) {
         let latest = self.latest_generation;
         let to_remove: Vec<u64> = self
@@ -936,10 +1093,16 @@ impl PublishRegistryState {
             .map(|(&gen_id, _)| gen_id)
             .collect();
         for gen_id in to_remove {
-            if let Some(desc) = self.retained.remove(&gen_id) {
+            let should_remove = match self.retained.get(&gen_id) {
+                Some(desc) => match fs::remove_file(&desc.path) {
+                    Ok(()) => true,
+                    Err(err) if err.kind() == ErrorKind::NotFound => true,
+                    Err(_) => false,
+                },
+                None => false,
+            };
+            if should_remove && let Some(desc) = self.retained.remove(&gen_id) {
                 self.retained_shm_bytes = self.retained_shm_bytes.saturating_sub(desc.file_len);
-                // Best-effort unlink; kernel retains inode for any still-open fd.
-                let _ = fs::remove_file(&desc.path);
             }
         }
     }
@@ -1307,9 +1470,11 @@ fn handle_pin_connection(
                 let Ok(pin_id) = read_u64(&payload, 0) else {
                     break;
                 };
-                let release_ok = match registry.lock() {
+                let release_res: Result<(), (IpcErrorCode, &'static str)> = match registry.lock() {
                     Ok(mut guard) => {
-                        if let Some(&(owner_sid, gen_id)) = guard.active_pins.get(&pin_id) {
+                        if hdr.coverage_epoch != guard.coverage_epoch {
+                            Err((IpcErrorCode::CoverageChanged, "coverage epoch mismatch"))
+                        } else if let Some(&(owner_sid, gen_id)) = guard.active_pins.get(&pin_id) {
                             if owner_sid == session_id {
                                 guard.active_pins.remove(&pin_id);
                                 if let Some(pos) = session_pins.iter().position(|&p| p == pin_id) {
@@ -1318,45 +1483,45 @@ fn handle_pin_connection(
                                 if let Some(desc) = guard.retained.get_mut(&gen_id) {
                                     desc.pin_count = desc.pin_count.saturating_sub(1);
                                 }
-                                true
+                                Ok(())
                             } else {
-                                false
+                                Err((IpcErrorCode::UnknownPin, "unknown or duplicate pin_id"))
                             }
                         } else {
-                            false
+                            Err((IpcErrorCode::UnknownPin, "unknown or duplicate pin_id"))
                         }
                     }
                     Err(_) => break,
                 };
-                if release_ok {
-                    if write_ipc_frame(
-                        &mut stream,
-                        IpcOpcode::ReleasePin.ack_code(),
-                        hdr.request_id,
-                        hdr.coverage_epoch,
-                        &[],
-                        max_frame_bytes,
-                    )
-                    .is_err()
-                    {
-                        break;
+                match release_res {
+                    Ok(()) => {
+                        if write_ipc_frame(
+                            &mut stream,
+                            IpcOpcode::ReleasePin.ack_code(),
+                            hdr.request_id,
+                            hdr.coverage_epoch,
+                            &[],
+                            max_frame_bytes,
+                        )
+                        .is_err()
+                        {
+                            break;
+                        }
                     }
-                } else {
-                    let err_payload = encode_ipc_error_payload(
-                        IpcErrorCode::UnknownPin,
-                        "unknown or duplicate pin_id",
-                    );
-                    if write_ipc_frame(
-                        &mut stream,
-                        IPC_ERROR_OPCODE,
-                        hdr.request_id,
-                        hdr.coverage_epoch,
-                        &err_payload,
-                        max_frame_bytes,
-                    )
-                    .is_err()
-                    {
-                        break;
+                    Err((code, detail)) => {
+                        let err_payload = encode_ipc_error_payload(code, detail);
+                        if write_ipc_frame(
+                            &mut stream,
+                            IPC_ERROR_OPCODE,
+                            hdr.request_id,
+                            hdr.coverage_epoch,
+                            &err_payload,
+                            max_frame_bytes,
+                        )
+                        .is_err()
+                        {
+                            break;
+                        }
                     }
                 }
             }
@@ -1711,5 +1876,139 @@ fn ipc_error_to_publication_error(
             }
         }
         Err(err) => err,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Barrier;
+
+    use super::*;
+
+    fn make_control_sandbox(tag: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(1);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = PathBuf::from("target/test-data/ctrl_unit").join(format!(
+            "{tag}_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        fs::create_dir_all(&dir).expect("create control test sandbox");
+        dir
+    }
+
+    #[test]
+    fn p1_01_watermark_monotonic_out_of_order_same_key_commits() {
+        let dir = make_control_sandbox("wm_mono");
+        let ctrl_path = dir.join("control.shm");
+        let k1 = [0x11u8; 32];
+        let k2 = [0x22u8; 32];
+        let keys = [k1, k2];
+
+        let writer = Arc::new(
+            ControlRegionWriter::create_new(
+                &ctrl_path,
+                [0x07u8; 16],
+                [0x08u8; 16],
+                1,
+                [0xaa; 32],
+                &keys,
+                1_000,
+            )
+            .expect("create control writer"),
+        );
+        let reader = ControlRegionReader::open(&ctrl_path).expect("open control reader");
+
+        // Deterministic out-of-order same-key commits: higher seq arrives first, lower seq second.
+        writer.update_watermark(&k1, 200, 50).expect("commit higher seq");
+        writer.update_watermark(&k1, 150, 49).expect("commit lower out-of-order seq");
+        assert_eq!(reader.read_key_observed_seq(&k1), Some(200));
+        let snap = reader.read_snapshot();
+        assert_eq!(snap.ingress_high_seq, 200);
+        assert_eq!(snap.callback_slot_high_water, 50);
+
+        // Concurrent out-of-order multi-thread commits for the same key.
+        let thread_count = 4;
+        let barrier = Arc::new(Barrier::new(thread_count));
+        let mut handles = Vec::with_capacity(thread_count);
+        for tid in 0..thread_count {
+            let w = Arc::clone(&writer);
+            let b = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                b.wait();
+                // Intentionally submit descending sequences interleaved across threads.
+                let base = 1_000 + (tid as u64) * 100;
+                for offset in (0..100u64).rev() {
+                    let seq = base + offset;
+                    let slot = 100 + seq;
+                    w.update_watermark(&k1, seq, slot).expect("concurrent watermark update");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("watermark worker joined");
+        }
+
+        let expected_max = 1_000 + (thread_count as u64 - 1) * 100 + 99;
+        assert_eq!(reader.read_key_observed_seq(&k1), Some(expected_max));
+        assert_eq!(reader.read_key_observed_seq(&k2), Some(0));
+        let final_snap = reader.read_snapshot();
+        assert_eq!(final_snap.ingress_high_seq, expected_max);
+        assert_eq!(final_snap.callback_slot_high_water, 100 + expected_max);
+
+        drop(reader);
+        drop(writer);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn control_raw_mmap_atomics_preserve_static_header_and_invalidation_order() {
+        let dir = make_control_sandbox("raw_mmap");
+        let ctrl_path = dir.join("control.shm");
+        let k1 = [0x01u8; 32];
+        let writer = ControlRegionWriter::create_new(
+            &ctrl_path,
+            [0x0au8; 16],
+            [0x0bu8; 16],
+            3,
+            [0x55u8; 32],
+            &[k1],
+            5_000,
+        )
+        .expect("create control writer");
+        let reader = ControlRegionReader::open(&ctrl_path).expect("open control reader");
+
+        assert_eq!(reader.source_uuid(), [0x0au8; 16]);
+        assert_eq!(reader.os_boot_id(), [0x0bu8; 16]);
+        assert_eq!(reader.manifest_digest(), [0x55u8; 32]);
+        assert_eq!(reader.keys(), &[k1]);
+
+        writer.publish_generation(1, true);
+        writer.update_heartbeat(9_999);
+        writer.update_watermark(&k1, 42, 77).expect("update watermark");
+
+        let snap = reader.read_snapshot();
+        assert_eq!(snap.state, Some(ControlState::Ready));
+        assert_eq!(snap.latest_generation, 1);
+        assert_eq!(snap.coverage_epoch, 3);
+        assert_eq!(snap.revocation_epoch, 1);
+        assert_eq!(snap.heartbeat_mono_ns, 9_999);
+        assert_eq!(snap.ingress_high_seq, 42);
+        assert_eq!(snap.callback_slot_high_water, 77);
+        assert_eq!(snap.fatal_code, 0);
+
+        let rev = writer.invalidate(Invalidation::SourceGap);
+        assert_eq!(rev, 2);
+        // Second invalidation must preserve the first fatal_code.
+        let rev2 = writer.invalidate(Invalidation::ResourceLimit);
+        assert_eq!(rev2, 3);
+        let inv_snap = reader.read_snapshot();
+        assert_eq!(inv_snap.state, Some(ControlState::Invalid));
+        assert_eq!(inv_snap.revocation_epoch, 3);
+        assert_eq!(inv_snap.fatal_code, Invalidation::SourceGap.code());
+
+        drop(reader);
+        drop(writer);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

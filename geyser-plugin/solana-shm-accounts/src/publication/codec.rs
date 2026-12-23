@@ -290,9 +290,9 @@ impl PublicationCodec {
 
         let key_count = header.key_count as usize;
         let baseline_count = header.baseline_count as usize;
-        if baseline_count == 0 {
+        if baseline_count == 0 || baseline_count > key_count {
             return Err(PublicationError::InvalidBaselineRecord {
-                reason: "baseline_count must be >= 1",
+                reason: "baseline_count must be in 1..=key_count",
             });
         }
 
@@ -420,7 +420,14 @@ impl PublicationCodec {
             .checked_mul(BASELINE_STRIDE as u64)
             .ok_or(PublicationError::ArithmeticOverflow { context: "baseline_table_len" })?;
         let base_slice = slice_range(bytes, header.baseline_offset, base_len, "baselines")?;
-        let mut baselines = Vec::with_capacity(baseline_count);
+        let mut baselines = Vec::new();
+        baselines.try_reserve_exact(baseline_count).map_err(|_| {
+            PublicationError::ResourceLimit {
+                resource: "baselines_alloc",
+                current: baseline_count as u64,
+                limit: key_count as u64,
+            }
+        })?;
         let mut expected_first_key: u32 = 0;
         let mut total_baseline_raw: u64 = 0;
 
@@ -2561,9 +2568,38 @@ fn decode_and_validate_path_proof(
             reason: "path proof node_count mismatch with header",
         });
     }
+
+    // Bound `node_count` by the physical minimum size of each framed PathProof node BEFORE
+    // performing any allocation (P2-04).
+    let kc_table_len = manifest
+        .len()
+        .checked_mul(KEY_COUNT_STRIDE)
+        .ok_or(PublicationError::ArithmeticOverflow { context: "path_node_min_bytes" })?;
+    let min_node_payload = BANK_RECORD_LEN
+        .checked_add(COMPLETION_RECORD_LEN)
+        .and_then(|v| v.checked_add(8))
+        .and_then(|v| v.checked_add(kc_table_len))
+        .and_then(|v| v.checked_add(8))
+        .ok_or(PublicationError::ArithmeticOverflow { context: "path_node_min_bytes" })?;
+    let min_framed_node_bytes = 8usize
+        .checked_add(min_node_payload)
+        .ok_or(PublicationError::ArithmeticOverflow { context: "path_node_min_bytes" })?;
+    let remaining_bytes = raw.len() - 8;
+    let max_possible_nodes = remaining_bytes / min_framed_node_bytes;
+    if node_count_u64 > max_possible_nodes as u64 {
+        return Err(PublicationError::InvalidPathProof {
+            reason: "path proof node_count exceeds physical capacity of remaining bytes",
+        });
+    }
+
     let node_count = u64_to_usize(node_count_u64, "path_proof_node_count")?;
     let mut pos: usize = 8;
-    let mut nodes = Vec::with_capacity(node_count);
+    let mut nodes = Vec::new();
+    nodes.try_reserve_exact(node_count).map_err(|_| PublicationError::ResourceLimit {
+        resource: "path_proof_nodes_alloc",
+        current: node_count_u64,
+        limit: max_possible_nodes as u64,
+    })?;
 
     for ni in 0..node_count {
         let node_bytes = read_framed_slice(raw, &mut pos, "path_proof_node")?;
@@ -2675,8 +2711,23 @@ fn decode_path_proof_node(
             reason: "path proof node delta count mismatch with distinct_changed_keys",
         });
     }
+    let min_framed_delta_bytes = 8usize
+        .checked_add(ACCOUNT_STRIDE)
+        .ok_or(PublicationError::ArithmeticOverflow { context: "path_delta_min_bytes" })?;
+    let remaining_delta_bytes = bytes.len().saturating_sub(pos);
+    let max_possible_deltas = (remaining_delta_bytes / min_framed_delta_bytes).min(manifest.len());
+    if k_u64 > max_possible_deltas as u64 {
+        return Err(PublicationError::InvalidPathProof {
+            reason: "path proof delta count exceeds physical capacity of remaining bytes",
+        });
+    }
     let k = u64_to_usize(k_u64, "path_node_delta_count")?;
-    let mut delta_accounts: Vec<OwnedAccountRecord> = Vec::with_capacity(k);
+    let mut delta_accounts: Vec<OwnedAccountRecord> = Vec::new();
+    delta_accounts.try_reserve_exact(k).map_err(|_| PublicationError::ResourceLimit {
+        resource: "path_proof_deltas_alloc",
+        current: k_u64,
+        limit: max_possible_deltas as u64,
+    })?;
 
     for di in 0..k {
         let canon = read_framed_slice(bytes, &mut pos, "path_node_delta_account")?;

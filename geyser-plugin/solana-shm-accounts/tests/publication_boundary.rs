@@ -1880,3 +1880,53 @@ fn full_retention_fails_closed_without_overwrite(#[case] case_id: usize) {
 
     let _ = pin_client.release_pin(boot_ev.coverage_epoch, pin1.pin_id);
 }
+
+#[test]
+fn path_proof_huge_node_count_with_valid_outer_digest_is_rejected() {
+    // P2-04: Short PathProof with huge consistent node_count (header + PathProof match)
+    // and valid outer header/body/completion/publication digests must fail closed BEFORE
+    // any large Vec allocation.
+    let mut buf = read_fixture("G8-bootstrap.bin");
+    let hdr = decode_header(&buf[..GEN_HEADER_LEN]).expect("decode G8 header");
+    let path_off = hdr.normalization_path_offset as usize;
+    let path_len = hdr.normalization_path_len as usize;
+    assert!(path_len >= 8);
+
+    let huge_node_count: u32 = u32::MAX;
+    // Set matching huge node_count in both GenerationHeader (offset 240..244) and PathProof prefix (first 8 bytes).
+    buf[240..244].copy_from_slice(&huge_node_count.to_le_bytes());
+    buf[path_off..path_off + 8].copy_from_slice(&u64::from(huge_node_count).to_le_bytes());
+
+    // Recompute PathProof digest, baseline_root_digest, completion_digest, publication_id, body_sha256, header_sha256
+    // so every outer digest is valid and the decoder reaches PathProof node_count validation.
+    let new_path_digest = domain_hash("path", &buf[path_off..path_off + path_len]);
+    let cov_baseline_digest: [u8; 32] =
+        buf[768 + 128..768 + 160].try_into().expect("baseline_digest slice");
+    let pub_account_map_digest: [u8; 32] =
+        buf[256 + 136..256 + 168].try_into().expect("account_map_digest slice");
+    let mut br_input = [0u8; 96];
+    br_input[0..32].copy_from_slice(&cov_baseline_digest);
+    br_input[32..64].copy_from_slice(&new_path_digest);
+    br_input[64..96].copy_from_slice(&pub_account_map_digest);
+    let new_baseline_root = domain_hash("baseline-root", &br_input);
+
+    // Update Completion512 (offset 1280): baseline_root_digest (+144) and normalization_path_digest (+432).
+    buf[1280 + 144..1280 + 176].copy_from_slice(&new_baseline_root);
+    buf[1280 + 432..1280 + 464].copy_from_slice(&new_path_digest);
+    let new_comp_digest = domain_hash("completion", &buf[1280..1280 + 512]);
+    // Update Publication256 (offset 256): completion_digest (+104) and publication_id (+224).
+    buf[256 + 104..256 + 136].copy_from_slice(&new_comp_digest);
+    let new_pub_id = domain_hash("publication", &buf[256..256 + 224]);
+    buf[256 + 224..256 + 256].copy_from_slice(&new_pub_id);
+
+    recompute_outer_digests(&mut buf);
+
+    let err = PublicationCodec::decode(&buf)
+        .expect_err("huge consistent node_count in short PathProof must fail closed");
+    assert!(matches!(
+        err,
+        PublicationError::InvalidPathProof {
+            reason: "path proof node_count exceeds physical capacity of remaining bytes"
+        }
+    ));
+}
