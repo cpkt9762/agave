@@ -1,26 +1,37 @@
 //! Single-writer immutable generation publisher for `lsb-shm-v2.0` (§2.1.6, §2.1.7, §4.1).
 
+#[cfg(any(test, feature = "producer"))]
 use std::fs;
+#[cfg(any(test, feature = "producer"))]
 use std::io::Write;
+#[cfg(any(test, feature = "producer"))]
 use std::path::{Path, PathBuf};
+#[cfg(any(test, feature = "producer"))]
 use std::sync::{Arc, Mutex};
 
-use crate::publication::codec::{
-    PublicationCodec, PublicationEvidence, ValidatedPage, compute_manifest_digest,
-};
+use crate::publication::codec::ValidatedPage;
+#[cfg(any(test, feature = "producer"))]
+use crate::publication::codec::{VerifiedPublication, compute_manifest_digest};
+#[cfg(any(test, feature = "producer"))]
 use crate::publication::control::{
     ControlRegionWriter, ControlSnapshot, PinServer, PublishRegistryState, RetainedGeneration,
     create_new_private_file, ensure_private_dir, format_coverage_dir_name,
     format_generation_file_name, format_source_dir_name,
 };
+#[cfg(any(test, feature = "producer"))]
 use crate::publication::error::{Invalidation, PublicationError};
-use crate::publication::identity::{ManifestEntry, PublicationIdentity, SourceRecord};
+use crate::publication::identity::PublicationIdentity;
+#[cfg(any(test, feature = "producer"))]
+use crate::publication::identity::{ManifestEntry, SourceRecord};
+#[cfg(any(test, feature = "producer"))]
 use crate::publication::layout::{CompletionKind, ControlState, Limits, MANIFEST_ROLES_MASK};
 
 /// Verified, immutable generation bytes ready for single-shot publication.
 ///
-/// Intentionally does NOT implement `Clone` or `Copy`: [`PublicationWriter::publish`]
-/// consumes ownership to enforce single-use generation publication.
+/// Intentionally does NOT implement `Clone` or `Copy`: `PublicationWriter::publish`
+/// consumes ownership to enforce single-use generation publication. All fields are private;
+/// instances can only be obtained via `PublicationWriter::verify_and_prepare` behind the
+/// non-default `producer` feature (or `#[cfg(test)]`).
 #[derive(Debug)]
 pub struct PreparedGeneration {
     bytes: Vec<u8>,
@@ -50,6 +61,9 @@ impl PreparedGeneration {
 }
 
 /// Configuration for creating a [`PublicationWriter`] for one coverage epoch.
+///
+/// Only available behind the non-default `producer` feature (or `#[cfg(test)]`).
+#[cfg(any(test, feature = "producer"))]
 #[derive(Debug, Clone)]
 pub struct PublicationWriterConfig {
     pub data_root: PathBuf,
@@ -63,6 +77,10 @@ pub struct PublicationWriterConfig {
 }
 
 /// Authoritative single writer for one `(source_uuid, coverage_epoch)` publication stream.
+///
+/// Only available behind the non-default `producer` feature (or `#[cfg(test)]`).
+/// Accepts only privately constructed [`VerifiedPublication`] and [`PreparedGeneration`] values.
+#[cfg(any(test, feature = "producer"))]
 pub struct PublicationWriter {
     coverage_dir: PathBuf,
     socket_path: PathBuf,
@@ -71,6 +89,7 @@ pub struct PublicationWriter {
     pin_server: Option<PinServer>,
 }
 
+#[cfg(any(test, feature = "producer"))]
 impl PublicationWriter {
     /// Creates the per-source/per-epoch directory, `control.shm`, and local Pin socket server.
     pub fn create(config: PublicationWriterConfig) -> Result<Self, PublicationError> {
@@ -153,14 +172,15 @@ impl PublicationWriter {
         })
     }
 
-    /// Independently verifies [`PublicationEvidence`], recomputes every count, offset, and digest,
-    /// and returns a non-`Clone` [`PreparedGeneration`].
+    /// Consumes a privately constructed [`VerifiedPublication`] and returns a non-`Clone`
+    /// [`PreparedGeneration`] ready for single-shot SHM publication (P1-14 / §4.1).
     ///
-    /// Takes no caller-supplied `complete` flag and performs no filesystem or socket I/O.
+    /// Performs no filesystem or socket I/O and accepts no caller-supplied `complete` flag or
+    /// unverified evidence fields.
     pub fn verify_and_prepare(
-        evidence: &PublicationEvidence,
+        verified: VerifiedPublication,
     ) -> Result<PreparedGeneration, PublicationError> {
-        let (bytes, validated) = PublicationCodec::encode_from_evidence(evidence)?;
+        let (bytes, validated) = verified.into_parts();
         Ok(PreparedGeneration { bytes, validated })
     }
 
@@ -390,11 +410,8 @@ impl PublicationWriter {
 
     /// Closes a single active reader session on the server side without invalidating the
     /// coverage epoch or disturbing other connected readers (test helper for P1-09).
-    #[cfg(test)]
-    pub(crate) fn close_reader_session_for_test(
-        &self,
-        session_id: u64,
-    ) -> Result<bool, PublicationError> {
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn close_reader_session_for_test(&self, session_id: u64) -> Result<bool, PublicationError> {
         let mut guard = self.registry.lock().map_err(|_| PublicationError::SourceUnhealthy {
             reason: "publish registry mutex poisoned",
         })?;
@@ -409,8 +426,8 @@ impl PublicationWriter {
     }
 
     /// Returns sorted currently connected reader session IDs (test helper for P1-09).
-    #[cfg(test)]
-    pub(crate) fn active_reader_session_ids_for_test(&self) -> Result<Vec<u64>, PublicationError> {
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn active_reader_session_ids_for_test(&self) -> Result<Vec<u64>, PublicationError> {
         let guard = self.registry.lock().map_err(|_| PublicationError::SourceUnhealthy {
             reason: "publish registry mutex poisoned",
         })?;
@@ -490,6 +507,7 @@ impl PublicationWriter {
     }
 }
 
+#[cfg(any(test, feature = "producer"))]
 impl Drop for PublicationWriter {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.registry.lock() {

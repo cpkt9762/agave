@@ -13,6 +13,10 @@ use crate::publication::identity::{
     PublicationRecord, SourceRecord, domain_hash, encode_limits_bytes, hash_baseline_root,
     hash_blockmeta, hash_processed, push_framed, raw_sha256, schema_id,
 };
+#[cfg(any(test, feature = "producer"))]
+use crate::publication::identity::{hash_entries, hash_transactions};
+#[cfg(any(test, feature = "producer"))]
+use crate::publication::layout::usize_to_u32;
 use crate::publication::layout::{
     ACCOUNT_FLAG_BASELINE_PAIR, ACCOUNT_FLAG_LAST_WRITE_PAIR, ACCOUNT_FLAG_RAW_TOMBSTONE,
     ACCOUNT_FLAG_SIGNATURE, ACCOUNT_FLAG_WRITE_VERSION, ACCOUNT_FLAGS_MASK, ACCOUNT_STRIDE,
@@ -26,17 +30,19 @@ use crate::publication::layout::{
     LIMITS_OFFSET, LIMITS_RECORD_LEN, Limits, MANIFEST_OFFSET, MANIFEST_ROLES_MASK,
     MANIFEST_STRIDE, PAGE_GRANULARITY, PAGE_MAGIC, PUBLICATION_OFFSET, PUBLICATION_RECORD_LEN,
     PresencePolicy, SOURCE_FLAG_RUNTIME_PROFILE_PRESENT, SOURCE_FLAGS_MASK, SOURCE_OFFSET,
-    SOURCE_RECORD_LEN, SYSVAR_OWNER, SourceClass, align64, align4096, u64_to_usize, usize_to_u32,
-    usize_to_u64,
+    SOURCE_RECORD_LEN, SYSVAR_OWNER, SourceClass, align64, align4096, u64_to_usize, usize_to_u64,
 };
 
-/// Source-side completion facts supplied to [`PublicationCodec::encode_from_evidence`].
+/// Raw source-side bank completion facts supplied to [`VerifiedCompletion::verify`] (§2.1.5 / §4.1).
 ///
-/// Intentionally contains no caller-supplied `complete` boolean or `checks` bitmask:
-/// the codec verifies all structural and count invariants and derives `checks = 0x1ff`
-/// and `flags` internally.
+/// Only available behind the non-default `producer` feature (or `#[cfg(test)]`).
+/// Intentionally contains no caller-supplied `complete` boolean, `checks` bitmask,
+/// per-key totals, or derived digests (`delta_digest`, `key_counts_digest`, `blockmeta_digest`,
+/// `processed_digest`, `footer_digest`): [`VerifiedCompletion::verify`] independently recomputes
+/// and cross-checks them before constructing [`VerifiedCompletion`].
+#[cfg(any(test, feature = "producer"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CompletionEvidence {
+pub struct CompletionFacts {
     pub kind: CompletionKind,
     pub account_fence_seq: u64,
     pub signed_callbacks: u64,
@@ -52,18 +58,342 @@ pub struct CompletionEvidence {
     pub account_events_digest: [u8; 32],
     pub transactions_digest: [u8; 32],
     pub entries_digest: [u8; 32],
-    pub delta_digest: [u8; 32],
     pub first_account_mono_ns: u64,
     pub last_account_mono_ns: u64,
     pub seal_mono_ns: u64,
 }
 
-/// Complete evidence bundle required to prepare and verify an immutable generation page.
+/// Privately constructed, library-verified bank completion proof (P1-14 / §2.1.5).
 ///
-/// Contains no caller-supplied `complete` flag; all digests, offsets, counts, Clock checks,
-/// and canonical bindings are recomputed and verified by the codec.
+/// All fields are private so callers cannot assemble a [`COMPLETION_CHECKS_FULL`] completion
+/// via struct literals. Production construction requires the non-default `producer` feature
+/// and full recomputation through [`VerifiedCompletion::verify`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PublicationEvidence {
+pub struct VerifiedCompletion {
+    kind: CompletionKind,
+    checks: u32,
+    account_fence_seq: u64,
+    admitted_account_callbacks: u64,
+    retained_account_callbacks: u64,
+    signed_callbacks: u64,
+    null_callbacks: u64,
+    expected_transactions: u64,
+    observed_transactions: u64,
+    expected_entries: u64,
+    observed_entries: u64,
+    first_account_seq: u64,
+    last_account_seq: u64,
+    distinct_changed_keys: u64,
+    duplicate_account_callbacks: u64,
+    parent_publication_id: [u8; 32],
+    key_counts_digest: [u8; 32],
+    account_events_digest: [u8; 32],
+    transactions_digest: [u8; 32],
+    entries_digest: [u8; 32],
+    delta_digest: [u8; 32],
+    blockmeta_digest: [u8; 32],
+    processed_digest: [u8; 32],
+    footer_digest: [u8; 32],
+    first_account_mono_ns: u64,
+    last_account_mono_ns: u64,
+    seal_mono_ns: u64,
+    flags: u32,
+    // Bind this verified completion strictly to the exact bank and manifest it was verified against.
+    bound_bank_digest: [u8; 32],
+    bound_manifest_digest: [u8; 32],
+}
+
+impl VerifiedCompletion {
+    #[must_use]
+    pub const fn kind(&self) -> CompletionKind {
+        self.kind
+    }
+
+    #[must_use]
+    pub const fn checks(&self) -> u32 {
+        self.checks
+    }
+
+    #[must_use]
+    pub const fn admitted_account_callbacks(&self) -> u64 {
+        self.admitted_account_callbacks
+    }
+
+    #[must_use]
+    pub const fn distinct_changed_keys(&self) -> u64 {
+        self.distinct_changed_keys
+    }
+
+    #[must_use]
+    pub const fn key_counts_digest(&self) -> [u8; 32] {
+        self.key_counts_digest
+    }
+
+    #[must_use]
+    pub const fn delta_digest(&self) -> [u8; 32] {
+        self.delta_digest
+    }
+}
+
+#[cfg(any(test, feature = "producer"))]
+impl VerifiedCompletion {
+    /// Independently verifies raw source completion facts against `bank`, `manifest`,
+    /// `key_counts`, `delta_accounts`, and `limits`, recomputing all totals and derived digests
+    /// before privately constructing [`VerifiedCompletion`] with [`COMPLETION_CHECKS_FULL`].
+    pub fn verify(
+        facts: &CompletionFacts,
+        bank: &BankRecord,
+        manifest: &[ManifestEntry],
+        key_counts: &[KeyCountRecord],
+        delta_accounts: &[OwnedAccountRecord],
+        limits: &Limits,
+    ) -> Result<Self, PublicationError> {
+        limits.validate()?;
+        validate_bank_record(bank, true)?;
+
+        match facts.kind {
+            CompletionKind::BootstrapRoot => {
+                if facts.parent_publication_id != [0u8; 32] {
+                    return Err(PublicationError::NonZeroUnsetOptional {
+                        section: "completion",
+                        field: "parent_publication_id",
+                    });
+                }
+            }
+            CompletionKind::Descendant => {
+                if facts.parent_publication_id == [0u8; 32] {
+                    return Err(PublicationError::InvalidCompletionRecord {
+                        reason: "Descendant must have non-zero parent_publication_id",
+                    });
+                }
+            }
+            CompletionKind::DeltaProof => {
+                return Err(PublicationError::InvalidCompletionRecord {
+                    reason: "DeltaProof cannot be published standalone",
+                });
+            }
+        }
+
+        let n = manifest.len();
+        if n == 0 || (n as u64) > limits.manifest_keys {
+            return Err(PublicationError::InvalidLength {
+                section: "manifest_keys",
+                expected: limits.manifest_keys,
+                actual: n as u64,
+            });
+        }
+        validate_manifest_entries(manifest, limits)?;
+        if key_counts.len() != n {
+            return Err(PublicationError::InvalidLength {
+                section: "key_counts",
+                expected: n as u64,
+                actual: key_counts.len() as u64,
+            });
+        }
+
+        let mut admitted_total: u64 = 0;
+        let mut retained_total: u64 = 0;
+        let mut distinct_changed: u64 = 0;
+        for (i, kc) in key_counts.iter().enumerate() {
+            if kc.key != manifest[i].key {
+                return Err(PublicationError::KeyMismatch { section: "key_counts", index: i });
+            }
+            validate_key_count_record(kc)?;
+            admitted_total = admitted_total
+                .checked_add(kc.admitted)
+                .ok_or(PublicationError::ArithmeticOverflow { context: "admitted_total" })?;
+            retained_total = retained_total
+                .checked_add(kc.retained)
+                .ok_or(PublicationError::ArithmeticOverflow { context: "retained_total" })?;
+            if kc.admitted > 0 {
+                distinct_changed = distinct_changed
+                    .checked_add(1)
+                    .ok_or(PublicationError::ArithmeticOverflow { context: "distinct_changed" })?;
+            }
+        }
+
+        if admitted_total > limits.bank_account_callbacks {
+            return Err(PublicationError::InvalidLength {
+                section: "bank_account_callbacks",
+                expected: limits.bank_account_callbacks,
+                actual: admitted_total,
+            });
+        }
+        let signed_plus_null = facts
+            .signed_callbacks
+            .checked_add(facts.null_callbacks)
+            .ok_or(PublicationError::ArithmeticOverflow { context: "signed_plus_null" })?;
+        if signed_plus_null != admitted_total {
+            return Err(PublicationError::InvalidCompletionRecord {
+                reason: "signed_callbacks + null_callbacks must equal admitted_account_callbacks",
+            });
+        }
+
+        // Verify delta_accounts match exact changed keys in strict sorted order and recompute delta_digest.
+        if (delta_accounts.len() as u64) != distinct_changed {
+            return Err(PublicationError::InvalidCompletionRecord {
+                reason: "delta_accounts length must equal distinct_changed_keys",
+            });
+        }
+        for (di, da) in delta_accounts.iter().enumerate() {
+            if di > 0 && delta_accounts[di - 1].record.key >= da.record.key {
+                return Err(PublicationError::UnsortedKeys { index: di });
+            }
+            let man_idx = manifest
+                .binary_search_by_key(&da.record.key, |m| m.key)
+                .map_err(|_| PublicationError::MissingManifestKey { key: da.record.key })?;
+            if key_counts[man_idx].admitted == 0 {
+                return Err(PublicationError::InvalidCompletionRecord {
+                    reason: "delta_accounts contains key with zero admitted callbacks",
+                });
+            }
+            if da.record.data_offset != 0 {
+                return Err(PublicationError::InvalidOffset {
+                    section: "delta_account",
+                    expected: 0,
+                    actual: da.record.data_offset,
+                });
+            }
+            let dlen = usize_to_u64(da.data.len(), "delta_account_data_len")?;
+            if da.record.data_len != dlen {
+                return Err(PublicationError::InvalidLength {
+                    section: "delta_account_data",
+                    expected: da.record.data_len,
+                    actual: dlen,
+                });
+            }
+            if raw_sha256(&da.data) != da.record.data_sha256 {
+                return Err(PublicationError::DigestMismatch { section: "delta_account_data" });
+            }
+            validate_account_semantics(&da.record, &manifest[man_idx], limits)?;
+        }
+
+        // Verify zero-write vs non-zero-write callback bounds and empty-sequence digests.
+        let empty_events_digest = compute_account_events_digest(&[])?;
+        let flags = if admitted_total == 0 {
+            if facts.first_account_seq != 0
+                || facts.last_account_seq != 0
+                || facts.duplicate_account_callbacks != 0
+                || facts.first_account_mono_ns != 0
+                || facts.last_account_mono_ns != 0
+            {
+                return Err(PublicationError::InvalidCompletionRecord {
+                    reason: "zero-write completion must have zero account callback metadata",
+                });
+            }
+            if facts.account_events_digest != empty_events_digest {
+                return Err(PublicationError::DigestMismatch { section: "account_events" });
+            }
+            0
+        } else {
+            if facts.first_account_seq == 0
+                || facts.first_account_seq > facts.last_account_seq
+                || facts.last_account_seq > facts.account_fence_seq
+                || facts.first_account_mono_ns > facts.last_account_mono_ns
+                || facts.duplicate_account_callbacks >= admitted_total
+            {
+                return Err(PublicationError::InvalidCompletionRecord {
+                    reason: "non-zero callback sequence, fence, duplicate, or timestamp invariant violated",
+                });
+            }
+            if facts.account_events_digest == [0u8; 32]
+                || facts.account_events_digest == empty_events_digest
+            {
+                return Err(PublicationError::DigestMismatch { section: "account_events" });
+            }
+            COMPLETION_FLAG_HAS_ACCOUNT_CALLBACKS
+        };
+
+        // Verify exact transaction and entry counts and empty-sequence digests.
+        if facts.expected_transactions != facts.observed_transactions
+            || facts.observed_transactions > limits.bank_transactions
+        {
+            return Err(PublicationError::InvalidCompletionRecord {
+                reason: "transaction counts must match and fit within limits",
+            });
+        }
+        let empty_tx_digest = hash_transactions(&[])?;
+        if facts.observed_transactions == 0 {
+            if facts.transactions_digest != empty_tx_digest {
+                return Err(PublicationError::DigestMismatch { section: "transactions" });
+            }
+        } else if facts.transactions_digest == [0u8; 32]
+            || facts.transactions_digest == empty_tx_digest
+        {
+            return Err(PublicationError::DigestMismatch { section: "transactions" });
+        }
+
+        if facts.expected_entries != facts.observed_entries
+            || facts.observed_entries > limits.bank_entries
+        {
+            return Err(PublicationError::InvalidCompletionRecord {
+                reason: "entry counts must match and fit within limits",
+            });
+        }
+        let empty_entries_digest = hash_entries(&[])?;
+        if facts.observed_entries == 0 {
+            if facts.entries_digest != empty_entries_digest {
+                return Err(PublicationError::DigestMismatch { section: "entries" });
+            }
+        } else if facts.entries_digest == [0u8; 32] || facts.entries_digest == empty_entries_digest
+        {
+            return Err(PublicationError::DigestMismatch { section: "entries" });
+        }
+
+        if facts.seal_mono_ns < bank.processed_mono_ns {
+            return Err(PublicationError::InvalidCompletionRecord {
+                reason: "seal_mono_ns cannot precede bank.processed_mono_ns",
+            });
+        }
+
+        let key_counts_digest = compute_key_counts_digest(key_counts)?;
+        let delta_digest = compute_delta_digest(delta_accounts)?;
+        let blockmeta_digest =
+            hash_blockmeta(bank, facts.expected_transactions, facts.expected_entries);
+        let processed_digest = hash_processed(bank);
+        let bound_bank_digest = domain_hash("bank", &encode_bank(bank));
+        let bound_manifest_digest = compute_manifest_digest(manifest)?;
+
+        Ok(Self {
+            kind: facts.kind,
+            checks: COMPLETION_CHECKS_FULL,
+            account_fence_seq: facts.account_fence_seq,
+            admitted_account_callbacks: admitted_total,
+            retained_account_callbacks: retained_total,
+            signed_callbacks: facts.signed_callbacks,
+            null_callbacks: facts.null_callbacks,
+            expected_transactions: facts.expected_transactions,
+            observed_transactions: facts.observed_transactions,
+            expected_entries: facts.expected_entries,
+            observed_entries: facts.observed_entries,
+            first_account_seq: facts.first_account_seq,
+            last_account_seq: facts.last_account_seq,
+            distinct_changed_keys: distinct_changed,
+            duplicate_account_callbacks: facts.duplicate_account_callbacks,
+            parent_publication_id: facts.parent_publication_id,
+            key_counts_digest,
+            account_events_digest: facts.account_events_digest,
+            transactions_digest: facts.transactions_digest,
+            entries_digest: facts.entries_digest,
+            delta_digest,
+            blockmeta_digest,
+            processed_digest,
+            footer_digest: bank.footer_digest,
+            first_account_mono_ns: facts.first_account_mono_ns,
+            last_account_mono_ns: facts.last_account_mono_ns,
+            seal_mono_ns: facts.seal_mono_ns,
+            flags,
+            bound_bank_digest,
+            bound_manifest_digest,
+        })
+    }
+}
+
+/// Complete inputs supplied to [`VerifiedPublication::verify`] behind the non-default `producer`
+/// feature (or `#[cfg(test)]`). Requires a privately constructed [`VerifiedCompletion`].
+#[cfg(any(test, feature = "producer"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicationInputs {
     pub generation: u64,
     pub source: SourceRecord,
     pub coverage_epoch: u64,
@@ -76,7 +406,7 @@ pub struct PublicationEvidence {
     pub anchor_last_blockhash: [u8; 32],
     pub limits: Limits,
     pub bank: BankRecord,
-    pub completion: CompletionEvidence,
+    pub completion: VerifiedCompletion,
     pub manifest: Vec<ManifestEntry>,
     pub accounts: Vec<OwnedAccountRecord>,
     pub key_counts: Vec<KeyCountRecord>,
@@ -87,10 +417,57 @@ pub struct PublicationEvidence {
     pub revocation_epoch: u64,
 }
 
+/// Privately constructed, single-use verified publication ready to prepare for SHM publication
+/// (P1-14 / §4.1).
+///
+/// All fields are private and `Clone`/`Copy` are intentionally NOT implemented. Can only be
+/// created by [`VerifiedPublication::verify`] behind the non-default `producer` feature (or
+/// `#[cfg(test)]`), which recomputes every count, binding, offset, and digest and decodes the
+/// encoded bytes back through [`PublicationCodec::decode`].
+#[derive(Debug)]
+pub struct VerifiedPublication {
+    #[cfg_attr(not(any(test, feature = "producer")), allow(dead_code))]
+    bytes: Vec<u8>,
+    validated: ValidatedPage,
+}
+
+impl VerifiedPublication {
+    #[must_use]
+    pub const fn identity(&self) -> &PublicationIdentity {
+        self.validated.identity()
+    }
+
+    #[must_use]
+    pub const fn validated(&self) -> &ValidatedPage {
+        &self.validated
+    }
+
+    #[must_use]
+    pub const fn file_len(&self) -> u64 {
+        self.validated.file_len()
+    }
+
+    #[cfg(any(test, feature = "producer"))]
+    pub(crate) fn into_parts(self) -> (Vec<u8>, ValidatedPage) {
+        (self.bytes, self.validated)
+    }
+}
+
+#[cfg(any(test, feature = "producer"))]
+impl VerifiedPublication {
+    /// Recomputes every binding, offset, count, and digest from [`PublicationInputs`],
+    /// encodes the canonical 4096-aligned generation file, validates it through
+    /// [`PublicationCodec::decode`], and privately constructs [`VerifiedPublication`].
+    pub fn verify(inputs: PublicationInputs) -> Result<Self, PublicationError> {
+        let (bytes, validated) = encode_from_verified_inputs(&inputs)?;
+        Ok(Self { bytes, validated })
+    }
+}
+
 /// Fully validated, immutable decoded generation page.
 ///
 /// All fields are private so callers cannot forge a [`ValidatedPage`] without passing
-/// full validation in [`PublicationCodec::decode`] or [`PublicationCodec::encode_from_evidence`].
+/// full validation in [`PublicationCodec::decode`] or [`VerifiedPublication::verify`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidatedPage {
     header: GenerationHeader,
@@ -702,222 +1079,335 @@ impl PublicationCodec {
             clock,
         })
     }
+}
 
-    /// Recomputes every binding, offset, count, and digest from [`PublicationEvidence`],
-    /// encodes the canonical 4096-aligned generation file, and validates it through [`Self::decode`].
-    pub fn encode_from_evidence(
-        evidence: &PublicationEvidence,
-    ) -> Result<(Vec<u8>, ValidatedPage), PublicationError> {
-        evidence.limits.validate()?;
-        validate_source_record(&evidence.source)?;
-        validate_bank_record(&evidence.bank, true)?;
+/// Internal canonical encoder called exclusively by [`VerifiedPublication::verify`].
+#[cfg(any(test, feature = "producer"))]
+fn encode_from_verified_inputs(
+    evidence: &PublicationInputs,
+) -> Result<(Vec<u8>, ValidatedPage), PublicationError> {
+    evidence.limits.validate()?;
+    validate_source_record(&evidence.source)?;
+    validate_bank_record(&evidence.bank, true)?;
 
-        if evidence.generation == 0 {
-            return Err(PublicationError::GenerationMismatch { expected: 1, actual: 0 });
-        }
-        if evidence.coverage_epoch == 0 {
-            return Err(PublicationError::InvalidCoverageRecord {
-                reason: "coverage_epoch must be >= 1",
-            });
-        }
-        if evidence.coverage_flags != COVERAGE_FLAG_FULL_MANIFEST_PRE_DROP {
-            return Err(PublicationError::UnknownFlags {
-                section: "coverage",
-                flags: evidence.coverage_flags,
-            });
-        }
-        if evidence.anchor_slot <= evidence.activation_slot_exclusive {
-            return Err(PublicationError::InvalidCoverageRecord {
-                reason: "anchor_slot must be strictly greater than activation_slot_exclusive",
-            });
-        }
+    if evidence.generation == 0 {
+        return Err(PublicationError::GenerationMismatch { expected: 1, actual: 0 });
+    }
+    if evidence.coverage_epoch == 0 {
+        return Err(PublicationError::InvalidCoverageRecord {
+            reason: "coverage_epoch must be >= 1",
+        });
+    }
+    if evidence.coverage_flags != COVERAGE_FLAG_FULL_MANIFEST_PRE_DROP {
+        return Err(PublicationError::UnknownFlags {
+            section: "coverage",
+            flags: evidence.coverage_flags,
+        });
+    }
+    if evidence.anchor_slot <= evidence.activation_slot_exclusive {
+        return Err(PublicationError::InvalidCoverageRecord {
+            reason: "anchor_slot must be strictly greater than activation_slot_exclusive",
+        });
+    }
 
-        let n = evidence.manifest.len();
-        if n == 0 || (n as u64) > evidence.limits.manifest_keys {
-            return Err(PublicationError::InvalidLength {
-                section: "manifest_keys",
-                expected: evidence.limits.manifest_keys,
-                actual: n as u64,
-            });
+    let n = evidence.manifest.len();
+    if n == 0 || (n as u64) > evidence.limits.manifest_keys {
+        return Err(PublicationError::InvalidLength {
+            section: "manifest_keys",
+            expected: evidence.limits.manifest_keys,
+            actual: n as u64,
+        });
+    }
+    if evidence.accounts.len() != n {
+        return Err(PublicationError::InvalidLength {
+            section: "accounts",
+            expected: n as u64,
+            actual: evidence.accounts.len() as u64,
+        });
+    }
+    if evidence.key_counts.len() != n {
+        return Err(PublicationError::InvalidLength {
+            section: "key_counts",
+            expected: n as u64,
+            actual: evidence.key_counts.len() as u64,
+        });
+    }
+    if evidence.baselines.is_empty() {
+        return Err(PublicationError::InvalidBaselineRecord {
+            reason: "baseline_count must be >= 1",
+        });
+    }
+
+    // Validate manifest sorting and fields, and verify VerifiedCompletion is bound to this
+    // exact bank, manifest, and key_counts (prevents cross-bank substitution).
+    validate_manifest_entries(&evidence.manifest, &evidence.limits)?;
+    let bank_bytes_check = encode_bank(&evidence.bank);
+    if domain_hash("bank", &bank_bytes_check) != evidence.completion.bound_bank_digest {
+        return Err(PublicationError::DigestMismatch { section: "verified_completion_bank" });
+    }
+    let manifest_digest_check = compute_manifest_digest(&evidence.manifest)?;
+    if manifest_digest_check != evidence.completion.bound_manifest_digest {
+        return Err(PublicationError::DigestMismatch { section: "verified_completion_manifest" });
+    }
+
+    // Normalize account records (recompute data_len and data_sha256, check semantics).
+    let mut normalized_accounts = Vec::with_capacity(n);
+    let mut total_account_data_len: u64 = 0;
+    let mut clock_index: Option<usize> = None;
+
+    for (i, acc) in evidence.accounts.iter().enumerate() {
+        let mut rec = acc.record;
+        if rec.key != evidence.manifest[i].key {
+            return Err(PublicationError::KeyMismatch { section: "account", index: i });
         }
-        if evidence.accounts.len() != n {
-            return Err(PublicationError::InvalidLength {
-                section: "accounts",
-                expected: n as u64,
-                actual: evidence.accounts.len() as u64,
-            });
+        let dlen = usize_to_u64(acc.data.len(), "account_data_len")?;
+        rec.data_len = dlen;
+        rec.data_sha256 = raw_sha256(&acc.data);
+        rec.data_offset = 0;
+        validate_account_semantics(&rec, &evidence.manifest[i], &evidence.limits)?;
+        total_account_data_len = total_account_data_len
+            .checked_add(dlen)
+            .ok_or(PublicationError::ArithmeticOverflow { context: "total_account_data_len" })?;
+        if rec.key == CLOCK_SYSVAR_KEY {
+            clock_index = Some(i);
         }
-        if evidence.key_counts.len() != n {
-            return Err(PublicationError::InvalidLength {
-                section: "key_counts",
-                expected: n as u64,
-                actual: evidence.key_counts.len() as u64,
-            });
+        normalized_accounts.push(OwnedAccountRecord { record: rec, data: acc.data.clone() });
+    }
+
+    let clock_idx = clock_index.ok_or(PublicationError::MissingOrInvalidClock {
+        reason: "Clock sysvar key is missing from manifest/accounts",
+    })?;
+    let _clock = validate_clock_account(&normalized_accounts[clock_idx], evidence.bank.slot)?;
+
+    // Re-verify key_counts match VerifiedCompletion's bound key_counts_digest.
+    let mut admitted_total: u64 = 0;
+    let mut retained_total: u64 = 0;
+    let mut distinct_changed: u64 = 0;
+    for (i, kc) in evidence.key_counts.iter().enumerate() {
+        if kc.key != evidence.manifest[i].key {
+            return Err(PublicationError::KeyMismatch { section: "key_counts", index: i });
         }
-        if evidence.baselines.is_empty() {
+        validate_key_count_record(kc)?;
+        admitted_total = admitted_total
+            .checked_add(kc.admitted)
+            .ok_or(PublicationError::ArithmeticOverflow { context: "admitted_total" })?;
+        retained_total = retained_total
+            .checked_add(kc.retained)
+            .ok_or(PublicationError::ArithmeticOverflow { context: "retained_total" })?;
+        if kc.admitted > 0 {
+            distinct_changed = distinct_changed
+                .checked_add(1)
+                .ok_or(PublicationError::ArithmeticOverflow { context: "distinct_changed" })?;
+        }
+    }
+    let key_counts_digest = compute_key_counts_digest(&evidence.key_counts)?;
+    if key_counts_digest != evidence.completion.key_counts_digest
+        || admitted_total != evidence.completion.admitted_account_callbacks
+        || retained_total != evidence.completion.retained_account_callbacks
+        || distinct_changed != evidence.completion.distinct_changed_keys
+    {
+        return Err(PublicationError::DigestMismatch { section: "verified_completion_key_counts" });
+    }
+
+    // Normalize baselines.
+    let mut normalized_baselines = Vec::with_capacity(evidence.baselines.len());
+    let mut expected_first: u32 = 0;
+    let mut total_baseline_raw: u64 = 0;
+    for (i, bl) in evidence.baselines.iter().enumerate() {
+        let mut rec = bl.record;
+        rec.batch_id = i as u64;
+        rec.request_offset = 0;
+        rec.response_offset = 0;
+        rec.request_len = usize_to_u64(bl.raw_request.len(), "baseline_req_len")?;
+        rec.response_len = usize_to_u64(bl.raw_response.len(), "baseline_resp_len")?;
+        rec.request_sha256 = raw_sha256(&bl.raw_request);
+        rec.response_sha256 = raw_sha256(&bl.raw_response);
+        if rec.first_key_index != expected_first || rec.key_count == 0 {
             return Err(PublicationError::InvalidBaselineRecord {
-                reason: "baseline_count must be >= 1",
+                reason: "baseline batch key range must be contiguous and non-empty",
             });
         }
-
-        // Validate manifest sorting and fields.
-        validate_manifest_entries(&evidence.manifest, &evidence.limits)?;
-
-        // Normalize account records (recompute data_len and data_sha256, check semantics).
-        let mut normalized_accounts = Vec::with_capacity(n);
-        let mut total_account_data_len: u64 = 0;
-        let mut clock_index: Option<usize> = None;
-
-        for (i, acc) in evidence.accounts.iter().enumerate() {
-            let mut rec = acc.record;
-            if rec.key != evidence.manifest[i].key {
-                return Err(PublicationError::KeyMismatch { section: "account", index: i });
-            }
-            let dlen = usize_to_u64(acc.data.len(), "account_data_len")?;
-            rec.data_len = dlen;
-            rec.data_sha256 = raw_sha256(&acc.data);
-            rec.data_offset = 0;
-            validate_account_semantics(&rec, &evidence.manifest[i], &evidence.limits)?;
-            total_account_data_len = total_account_data_len.checked_add(dlen).ok_or(
-                PublicationError::ArithmeticOverflow { context: "total_account_data_len" },
-            )?;
-            if rec.key == CLOCK_SYSVAR_KEY {
-                clock_index = Some(i);
-            }
-            normalized_accounts.push(OwnedAccountRecord { record: rec, data: acc.data.clone() });
-        }
-
-        let clock_idx = clock_index.ok_or(PublicationError::MissingOrInvalidClock {
-            reason: "Clock sysvar key is missing from manifest/accounts",
-        })?;
-        let _clock = validate_clock_account(&normalized_accounts[clock_idx], evidence.bank.slot)?;
-
-        // Validate key_counts and derive completion counts.
-        let mut admitted_total: u64 = 0;
-        let mut retained_total: u64 = 0;
-        let mut distinct_changed: u64 = 0;
-        for (i, kc) in evidence.key_counts.iter().enumerate() {
-            if kc.key != evidence.manifest[i].key {
-                return Err(PublicationError::KeyMismatch { section: "key_counts", index: i });
-            }
-            validate_key_count_record(kc)?;
-            admitted_total = admitted_total
-                .checked_add(kc.admitted)
-                .ok_or(PublicationError::ArithmeticOverflow { context: "admitted_total" })?;
-            retained_total = retained_total
-                .checked_add(kc.retained)
-                .ok_or(PublicationError::ArithmeticOverflow { context: "retained_total" })?;
-            if kc.admitted > 0 {
-                distinct_changed = distinct_changed
-                    .checked_add(1)
-                    .ok_or(PublicationError::ArithmeticOverflow { context: "distinct_changed" })?;
-            }
-        }
-
-        // Normalize baselines.
-        let mut normalized_baselines = Vec::with_capacity(evidence.baselines.len());
-        let mut expected_first: u32 = 0;
-        let mut total_baseline_raw: u64 = 0;
-        for (i, bl) in evidence.baselines.iter().enumerate() {
-            let mut rec = bl.record;
-            rec.batch_id = i as u64;
-            rec.request_offset = 0;
-            rec.response_offset = 0;
-            rec.request_len = usize_to_u64(bl.raw_request.len(), "baseline_req_len")?;
-            rec.response_len = usize_to_u64(bl.raw_response.len(), "baseline_resp_len")?;
-            rec.request_sha256 = raw_sha256(&bl.raw_request);
-            rec.response_sha256 = raw_sha256(&bl.raw_response);
-            if rec.first_key_index != expected_first || rec.key_count == 0 {
-                return Err(PublicationError::InvalidBaselineRecord {
-                    reason: "baseline batch key range must be contiguous and non-empty",
-                });
-            }
-            expected_first = expected_first
-                .checked_add(rec.key_count)
-                .ok_or(PublicationError::ArithmeticOverflow { context: "baseline_key_coverage" })?;
-            if rec.request_len == 0 || rec.response_len == 0 {
-                return Err(PublicationError::InvalidBaselineRecord {
-                    reason: "baseline raw request and response must be non-empty",
-                });
-            }
-            let batch_raw = rec
-                .request_len
-                .checked_add(rec.response_len)
-                .ok_or(PublicationError::ArithmeticOverflow { context: "baseline_raw_bytes" })?;
-            total_baseline_raw = total_baseline_raw
-                .checked_add(batch_raw)
-                .ok_or(PublicationError::ArithmeticOverflow { context: "baseline_raw_bytes" })?;
-            if total_baseline_raw > evidence.limits.baseline_raw_bytes {
-                return Err(PublicationError::InvalidLength {
-                    section: "baseline_raw_bytes",
-                    expected: evidence.limits.baseline_raw_bytes,
-                    actual: total_baseline_raw,
-                });
-            }
-            normalized_baselines.push(OwnedBaselineBatch {
-                record: rec,
-                raw_request: bl.raw_request.clone(),
-                raw_response: bl.raw_response.clone(),
-            });
-        }
-        let n_u32 = usize_to_u32(n, "key_count")?;
-        let b_u32 = usize_to_u32(normalized_baselines.len(), "baseline_count")?;
-        if expected_first != n_u32 {
+        expected_first = expected_first
+            .checked_add(rec.key_count)
+            .ok_or(PublicationError::ArithmeticOverflow { context: "baseline_key_coverage" })?;
+        if rec.request_len == 0 || rec.response_len == 0 {
             return Err(PublicationError::InvalidBaselineRecord {
-                reason: "baseline batches do not cover exact manifest key set",
+                reason: "baseline raw request and response must be non-empty",
             });
         }
+        let batch_raw = rec
+            .request_len
+            .checked_add(rec.response_len)
+            .ok_or(PublicationError::ArithmeticOverflow { context: "baseline_raw_bytes" })?;
+        total_baseline_raw = total_baseline_raw
+            .checked_add(batch_raw)
+            .ok_or(PublicationError::ArithmeticOverflow { context: "baseline_raw_bytes" })?;
+        if total_baseline_raw > evidence.limits.baseline_raw_bytes {
+            return Err(PublicationError::InvalidLength {
+                section: "baseline_raw_bytes",
+                expected: evidence.limits.baseline_raw_bytes,
+                actual: total_baseline_raw,
+            });
+        }
+        normalized_baselines.push(OwnedBaselineBatch {
+            record: rec,
+            raw_request: bl.raw_request.clone(),
+            raw_response: bl.raw_response.clone(),
+        });
+    }
+    let n_u32 = usize_to_u32(n, "key_count")?;
+    let b_u32 = usize_to_u32(normalized_baselines.len(), "baseline_count")?;
+    if expected_first != n_u32 {
+        return Err(PublicationError::InvalidBaselineRecord {
+            reason: "baseline batches do not cover exact manifest key set",
+        });
+    }
 
-        // Compute section offsets.
-        let accounts_offset = MANIFEST_OFFSET
-            .checked_add(
-                (n as u64)
-                    .checked_mul(MANIFEST_STRIDE as u64)
-                    .ok_or(PublicationError::ArithmeticOverflow { context: "accounts_offset" })?,
-            )
-            .ok_or(PublicationError::ArithmeticOverflow { context: "accounts_offset" })?;
-        let key_counts_offset = accounts_offset
-            .checked_add(
-                (n as u64)
-                    .checked_mul(ACCOUNT_STRIDE as u64)
-                    .ok_or(PublicationError::ArithmeticOverflow { context: "key_counts_offset" })?,
-            )
-            .ok_or(PublicationError::ArithmeticOverflow { context: "key_counts_offset" })?;
-        let baseline_offset = key_counts_offset
-            .checked_add(
-                (n as u64)
-                    .checked_mul(KEY_COUNT_STRIDE as u64)
-                    .ok_or(PublicationError::ArithmeticOverflow { context: "baseline_offset" })?,
-            )
-            .ok_or(PublicationError::ArithmeticOverflow { context: "baseline_offset" })?;
-        let baseline_end = baseline_offset
-            .checked_add(
-                (normalized_baselines.len() as u64)
-                    .checked_mul(BASELINE_STRIDE as u64)
-                    .ok_or(PublicationError::ArithmeticOverflow { context: "blob_offset" })?,
-            )
-            .ok_or(PublicationError::ArithmeticOverflow { context: "blob_offset" })?;
-        let blob_offset = align64(baseline_end)?;
+    // Compute section offsets.
+    let accounts_offset = MANIFEST_OFFSET
+        .checked_add(
+            (n as u64)
+                .checked_mul(MANIFEST_STRIDE as u64)
+                .ok_or(PublicationError::ArithmeticOverflow { context: "accounts_offset" })?,
+        )
+        .ok_or(PublicationError::ArithmeticOverflow { context: "accounts_offset" })?;
+    let key_counts_offset = accounts_offset
+        .checked_add(
+            (n as u64)
+                .checked_mul(ACCOUNT_STRIDE as u64)
+                .ok_or(PublicationError::ArithmeticOverflow { context: "key_counts_offset" })?,
+        )
+        .ok_or(PublicationError::ArithmeticOverflow { context: "key_counts_offset" })?;
+    let baseline_offset = key_counts_offset
+        .checked_add(
+            (n as u64)
+                .checked_mul(KEY_COUNT_STRIDE as u64)
+                .ok_or(PublicationError::ArithmeticOverflow { context: "baseline_offset" })?,
+        )
+        .ok_or(PublicationError::ArithmeticOverflow { context: "baseline_offset" })?;
+    let baseline_end = baseline_offset
+        .checked_add(
+            (normalized_baselines.len() as u64)
+                .checked_mul(BASELINE_STRIDE as u64)
+                .ok_or(PublicationError::ArithmeticOverflow { context: "blob_offset" })?,
+        )
+        .ok_or(PublicationError::ArithmeticOverflow { context: "blob_offset" })?;
+    let blob_offset = align64(baseline_end)?;
 
-        // Encode PathProof if BootstrapRoot.
-        let (path_bytes, norm_node_count) = match evidence.completion.kind {
+    // Encode PathProof if BootstrapRoot.
+    let (path_bytes, norm_node_count) = match evidence.completion.kind {
+        CompletionKind::BootstrapRoot => {
+            let Some(path) = evidence.path_proof.as_ref() else {
+                return Err(PublicationError::InvalidPathProof {
+                    reason: "BootstrapRoot requires PathProof",
+                });
+            };
+            let encoded = encode_path_proof(path)?;
+            let node_count = usize_to_u32(path.nodes.len(), "normalization_node_count")?;
+            (Some(encoded), node_count)
+        }
+        CompletionKind::Descendant => {
+            if evidence.path_proof.is_some() {
+                return Err(PublicationError::InvalidPathProof {
+                    reason: "Descendant must not include PathProof",
+                });
+            }
+            (None, 0)
+        }
+        CompletionKind::DeltaProof => {
+            return Err(PublicationError::InvalidCompletionRecord {
+                reason: "DeltaProof cannot be published standalone",
+            });
+        }
+    };
+
+    // Plan canonical blob offsets.
+    let mut cursor = blob_offset;
+    for acc in &mut normalized_accounts {
+        if acc.record.data_len == 0 {
+            acc.record.data_offset = 0;
+        } else {
+            let off = align64(cursor)?;
+            acc.record.data_offset = off;
+            cursor = off
+                .checked_add(acc.record.data_len)
+                .ok_or(PublicationError::ArithmeticOverflow { context: "blob_account_end" })?;
+        }
+    }
+    for bl in &mut normalized_baselines {
+        let req_off = align64(cursor)?;
+        bl.record.request_offset = req_off;
+        cursor = req_off
+            .checked_add(bl.record.request_len)
+            .ok_or(PublicationError::ArithmeticOverflow { context: "blob_req_end" })?;
+
+        let resp_off = align64(cursor)?;
+        bl.record.response_offset = resp_off;
+        cursor = resp_off
+            .checked_add(bl.record.response_len)
+            .ok_or(PublicationError::ArithmeticOverflow { context: "blob_resp_end" })?;
+    }
+    let (norm_path_offset, norm_path_len) = if let Some(ref pb) = path_bytes {
+        let off = align64(cursor)?;
+        let len = usize_to_u64(pb.len(), "norm_path_len")?;
+        cursor = off
+            .checked_add(len)
+            .ok_or(PublicationError::ArithmeticOverflow { context: "blob_path_end" })?;
+        (off, len)
+    } else {
+        (0, 0)
+    };
+
+    let blob_len = cursor
+        .checked_sub(blob_offset)
+        .ok_or(PublicationError::ArithmeticOverflow { context: "blob_len" })?;
+    let file_len = align4096(cursor)?;
+    if file_len > evidence.limits.publication_file_bytes {
+        return Err(PublicationError::ResourceLimit {
+            resource: "publication_file_bytes",
+            current: file_len,
+            limit: evidence.limits.publication_file_bytes,
+        });
+    }
+
+    // Compute all digests.
+    let limits_bytes = encode_limits_bytes(&evidence.limits);
+    let manifest_digest = manifest_digest_check;
+    let limits_digest = domain_hash("limits", &limits_bytes);
+    let baseline_digest = compute_baselines_digest(&normalized_baselines)?;
+    let account_map_digest = compute_account_map_digest(&normalized_accounts)?;
+    let clock_account_digest = compute_canonical_account_digest(&normalized_accounts[clock_idx])?;
+
+    let mut coverage = CoverageRecord {
+        coverage_epoch: evidence.coverage_epoch,
+        activation_slot_exclusive: evidence.activation_slot_exclusive,
+        activation_seq: evidence.activation_seq,
+        registration_request_id: evidence.registration_request_id,
+        manifest_digest,
+        ack_digest: [0u8; 32],
+        limits_digest,
+        baseline_digest,
+        schema_id: schema_id(),
+        key_count: n_u32,
+        baseline_count: b_u32,
+        flags: evidence.coverage_flags,
+        anchor_slot: evidence.anchor_slot,
+        anchor_bank_id: evidence.anchor_bank_id,
+        anchor_last_blockhash: evidence.anchor_last_blockhash,
+    };
+    coverage.ack_digest = compute_ack_digest(&evidence.source, &evidence.limits, &coverage);
+
+    let (normalization_path_digest, baseline_root_digest, parent_publication_id) =
+        match evidence.completion.kind {
             CompletionKind::BootstrapRoot => {
-                let Some(path) = evidence.path_proof.as_ref() else {
-                    return Err(PublicationError::InvalidPathProof {
-                        reason: "BootstrapRoot requires PathProof",
-                    });
-                };
-                let encoded = encode_path_proof(path)?;
-                let node_count = usize_to_u32(path.nodes.len(), "normalization_node_count")?;
-                (Some(encoded), node_count)
+                let pb = path_bytes.as_deref().unwrap_or(&[]);
+                let path_digest = domain_hash("path", pb);
+                let br_digest =
+                    hash_baseline_root(&baseline_digest, &path_digest, &account_map_digest);
+                (path_digest, br_digest, [0u8; 32])
             }
             CompletionKind::Descendant => {
-                if evidence.path_proof.is_some() {
-                    return Err(PublicationError::InvalidPathProof {
-                        reason: "Descendant must not include PathProof",
-                    });
-                }
-                (None, 0)
+                ([0u8; 32], [0u8; 32], evidence.completion.parent_publication_id)
             }
             CompletionKind::DeltaProof => {
                 return Err(PublicationError::InvalidCompletionRecord {
@@ -926,269 +1416,173 @@ impl PublicationCodec {
             }
         };
 
-        // Plan canonical blob offsets.
-        let mut cursor = blob_offset;
-        for acc in &mut normalized_accounts {
-            if acc.record.data_len == 0 {
-                acc.record.data_offset = 0;
-            } else {
-                let off = align64(cursor)?;
-                acc.record.data_offset = off;
-                cursor = off
-                    .checked_add(acc.record.data_len)
-                    .ok_or(PublicationError::ArithmeticOverflow { context: "blob_account_end" })?;
-            }
-        }
-        for bl in &mut normalized_baselines {
-            let req_off = align64(cursor)?;
-            bl.record.request_offset = req_off;
-            cursor = req_off
-                .checked_add(bl.record.request_len)
-                .ok_or(PublicationError::ArithmeticOverflow { context: "blob_req_end" })?;
+    let vc = &evidence.completion;
+    let completion = CompletionRecord {
+        kind: vc.kind,
+        checks: vc.checks,
+        account_fence_seq: vc.account_fence_seq,
+        admitted_account_callbacks: vc.admitted_account_callbacks,
+        retained_account_callbacks: vc.retained_account_callbacks,
+        signed_callbacks: vc.signed_callbacks,
+        null_callbacks: vc.null_callbacks,
+        expected_transactions: vc.expected_transactions,
+        observed_transactions: vc.observed_transactions,
+        expected_entries: vc.expected_entries,
+        observed_entries: vc.observed_entries,
+        first_account_seq: vc.first_account_seq,
+        last_account_seq: vc.last_account_seq,
+        distinct_changed_keys: vc.distinct_changed_keys,
+        duplicate_account_callbacks: vc.duplicate_account_callbacks,
+        parent_publication_id,
+        baseline_root_digest,
+        key_counts_digest: vc.key_counts_digest,
+        account_events_digest: vc.account_events_digest,
+        transactions_digest: vc.transactions_digest,
+        entries_digest: vc.entries_digest,
+        delta_digest: vc.delta_digest,
+        blockmeta_digest: vc.blockmeta_digest,
+        processed_digest: vc.processed_digest,
+        footer_digest: vc.footer_digest,
+        normalization_path_digest,
+        first_account_mono_ns: vc.first_account_mono_ns,
+        last_account_mono_ns: vc.last_account_mono_ns,
+        seal_mono_ns: vc.seal_mono_ns,
+        error_code: 0,
+        flags: vc.flags,
+    };
 
-            let resp_off = align64(cursor)?;
-            bl.record.response_offset = resp_off;
-            cursor = resp_off
-                .checked_add(bl.record.response_len)
-                .ok_or(PublicationError::ArithmeticOverflow { context: "blob_resp_end" })?;
-        }
-        let (norm_path_offset, norm_path_len) = if let Some(ref pb) = path_bytes {
-            let off = align64(cursor)?;
-            let len = usize_to_u64(pb.len(), "norm_path_len")?;
-            cursor = off
-                .checked_add(len)
-                .ok_or(PublicationError::ArithmeticOverflow { context: "blob_path_end" })?;
-            (off, len)
-        } else {
-            (0, 0)
-        };
+    let source_bytes = encode_source(&evidence.source);
+    let coverage_bytes = encode_coverage(&coverage);
+    let bank_bytes = bank_bytes_check;
+    let completion_bytes = encode_completion(&completion);
 
-        let blob_len = cursor
-            .checked_sub(blob_offset)
-            .ok_or(PublicationError::ArithmeticOverflow { context: "blob_len" })?;
-        let file_len = align4096(cursor)?;
-        if file_len > evidence.limits.publication_file_bytes {
-            return Err(PublicationError::ResourceLimit {
-                resource: "publication_file_bytes",
-                current: file_len,
-                limit: evidence.limits.publication_file_bytes,
-            });
-        }
+    let mut publication = PublicationRecord {
+        generation: evidence.generation,
+        source_digest: domain_hash("source", &source_bytes),
+        coverage_digest: domain_hash("coverage", &coverage_bytes),
+        bank_record_digest: domain_hash("bank", &bank_bytes),
+        completion_digest: domain_hash("completion", &completion_bytes),
+        account_map_digest,
+        clock_account_digest,
+        published_mono_ns: evidence.published_mono_ns,
+        publish_ingress_high_seq: evidence.publish_ingress_high_seq,
+        revocation_epoch: evidence.revocation_epoch,
+        publication_id: [0u8; 32],
+    };
+    let mut pub_bytes = encode_publication(&publication);
+    publication.publication_id = domain_hash("publication", &pub_bytes[0..224]);
+    pub_bytes[224..256].copy_from_slice(&publication.publication_id);
 
-        // Compute all digests.
-        let limits_bytes = encode_limits_bytes(&evidence.limits);
-        let manifest_digest = compute_manifest_digest(&evidence.manifest)?;
-        let limits_digest = domain_hash("limits", &limits_bytes);
-        let baseline_digest = compute_baselines_digest(&normalized_baselines)?;
-        let account_map_digest = compute_account_map_digest(&normalized_accounts)?;
-        let clock_account_digest =
-            compute_canonical_account_digest(&normalized_accounts[clock_idx])?;
-        let key_counts_digest = compute_key_counts_digest(&evidence.key_counts)?;
-        let blockmeta_digest = hash_blockmeta(
-            &evidence.bank,
-            evidence.completion.expected_transactions,
-            evidence.completion.expected_entries,
-        );
-        let processed_digest = hash_processed(&evidence.bank);
+    // Allocate the exact 4096-aligned buffer (zero-initialized so all padding is 0).
+    let file_len_usize = u64_to_usize(file_len, "file_len")?;
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(file_len_usize).map_err(|_| PublicationError::ResourceLimit {
+        resource: "publication_encode_alloc",
+        current: file_len,
+        limit: evidence.limits.publication_file_bytes,
+    })?;
+    buf.resize(file_len_usize, 0);
 
-        let mut coverage = CoverageRecord {
-            coverage_epoch: evidence.coverage_epoch,
-            activation_slot_exclusive: evidence.activation_slot_exclusive,
-            activation_seq: evidence.activation_seq,
-            registration_request_id: evidence.registration_request_id,
-            manifest_digest,
-            ack_digest: [0u8; 32],
-            limits_digest,
-            baseline_digest,
-            schema_id: schema_id(),
-            key_count: n_u32,
-            baseline_count: b_u32,
-            flags: evidence.coverage_flags,
-            anchor_slot: evidence.anchor_slot,
-            anchor_bank_id: evidence.anchor_bank_id,
-            anchor_last_blockhash: evidence.anchor_last_blockhash,
-        };
-        coverage.ack_digest = compute_ack_digest(&evidence.source, &evidence.limits, &coverage);
+    write_at(&mut buf, PUBLICATION_OFFSET, &pub_bytes)?;
+    write_at(&mut buf, SOURCE_OFFSET, &source_bytes)?;
+    write_at(&mut buf, COVERAGE_OFFSET, &coverage_bytes)?;
+    write_at(&mut buf, BANK_OFFSET, &bank_bytes)?;
+    write_at(&mut buf, COMPLETION_OFFSET, &completion_bytes)?;
+    write_at(&mut buf, LIMITS_OFFSET, &limits_bytes)?;
 
-        let (normalization_path_digest, baseline_root_digest, parent_publication_id) =
-            match evidence.completion.kind {
-                CompletionKind::BootstrapRoot => {
-                    let pb = path_bytes.as_deref().unwrap_or(&[]);
-                    let path_digest = domain_hash("path", pb);
-                    let br_digest =
-                        hash_baseline_root(&baseline_digest, &path_digest, &account_map_digest);
-                    (path_digest, br_digest, [0u8; 32])
-                }
-                CompletionKind::Descendant => {
-                    ([0u8; 32], [0u8; 32], evidence.completion.parent_publication_id)
-                }
-                CompletionKind::DeltaProof => {
-                    return Err(PublicationError::InvalidCompletionRecord {
-                        reason: "DeltaProof cannot be published standalone",
-                    });
-                }
-            };
-
-        let completion_flags =
-            if admitted_total > 0 { COMPLETION_FLAG_HAS_ACCOUNT_CALLBACKS } else { 0 };
-        let completion = CompletionRecord {
-            kind: evidence.completion.kind,
-            checks: COMPLETION_CHECKS_FULL,
-            account_fence_seq: evidence.completion.account_fence_seq,
-            admitted_account_callbacks: admitted_total,
-            retained_account_callbacks: retained_total,
-            signed_callbacks: evidence.completion.signed_callbacks,
-            null_callbacks: evidence.completion.null_callbacks,
-            expected_transactions: evidence.completion.expected_transactions,
-            observed_transactions: evidence.completion.observed_transactions,
-            expected_entries: evidence.completion.expected_entries,
-            observed_entries: evidence.completion.observed_entries,
-            first_account_seq: evidence.completion.first_account_seq,
-            last_account_seq: evidence.completion.last_account_seq,
-            distinct_changed_keys: distinct_changed,
-            duplicate_account_callbacks: evidence.completion.duplicate_account_callbacks,
-            parent_publication_id,
-            baseline_root_digest,
-            key_counts_digest,
-            account_events_digest: evidence.completion.account_events_digest,
-            transactions_digest: evidence.completion.transactions_digest,
-            entries_digest: evidence.completion.entries_digest,
-            delta_digest: evidence.completion.delta_digest,
-            blockmeta_digest,
-            processed_digest,
-            footer_digest: evidence.bank.footer_digest,
-            normalization_path_digest,
-            first_account_mono_ns: evidence.completion.first_account_mono_ns,
-            last_account_mono_ns: evidence.completion.last_account_mono_ns,
-            seal_mono_ns: evidence.completion.seal_mono_ns,
-            error_code: 0,
-            flags: completion_flags,
-        };
-
-        let source_bytes = encode_source(&evidence.source);
-        let coverage_bytes = encode_coverage(&coverage);
-        let bank_bytes = encode_bank(&evidence.bank);
-        let completion_bytes = encode_completion(&completion);
-
-        let mut publication = PublicationRecord {
-            generation: evidence.generation,
-            source_digest: domain_hash("source", &source_bytes),
-            coverage_digest: domain_hash("coverage", &coverage_bytes),
-            bank_record_digest: domain_hash("bank", &bank_bytes),
-            completion_digest: domain_hash("completion", &completion_bytes),
-            account_map_digest,
-            clock_account_digest,
-            published_mono_ns: evidence.published_mono_ns,
-            publish_ingress_high_seq: evidence.publish_ingress_high_seq,
-            revocation_epoch: evidence.revocation_epoch,
-            publication_id: [0u8; 32],
-        };
-        let mut pub_bytes = encode_publication(&publication);
-        publication.publication_id = domain_hash("publication", &pub_bytes[0..224]);
-        pub_bytes[224..256].copy_from_slice(&publication.publication_id);
-
-        // Allocate the exact 4096-aligned buffer (zero-initialized so all padding is 0).
-        let file_len_usize = u64_to_usize(file_len, "file_len")?;
-        let mut buf = vec![0u8; file_len_usize];
-
-        write_at(&mut buf, PUBLICATION_OFFSET, &pub_bytes)?;
-        write_at(&mut buf, SOURCE_OFFSET, &source_bytes)?;
-        write_at(&mut buf, COVERAGE_OFFSET, &coverage_bytes)?;
-        write_at(&mut buf, BANK_OFFSET, &bank_bytes)?;
-        write_at(&mut buf, COMPLETION_OFFSET, &completion_bytes)?;
-        write_at(&mut buf, LIMITS_OFFSET, &limits_bytes)?;
-
-        for (i, entry) in evidence.manifest.iter().enumerate() {
-            let off =
-                MANIFEST_OFFSET
-                    .checked_add((i as u64).checked_mul(MANIFEST_STRIDE as u64).ok_or(
-                        PublicationError::ArithmeticOverflow { context: "manifest_write" },
-                    )?)
-                    .ok_or(PublicationError::ArithmeticOverflow { context: "manifest_write" })?;
-            write_at(&mut buf, off, &encode_manifest_entry(entry))?;
-        }
-
-        for (i, acc) in normalized_accounts.iter().enumerate() {
-            let off = accounts_offset
-                .checked_add(
-                    (i as u64)
-                        .checked_mul(ACCOUNT_STRIDE as u64)
-                        .ok_or(PublicationError::ArithmeticOverflow { context: "account_write" })?,
-                )
-                .ok_or(PublicationError::ArithmeticOverflow { context: "account_write" })?;
-            write_at(&mut buf, off, &encode_account_record(&acc.record))?;
-            if !acc.data.is_empty() {
-                write_at(&mut buf, acc.record.data_offset, &acc.data)?;
-            }
-        }
-
-        for (i, kc) in evidence.key_counts.iter().enumerate() {
-            let off =
-                key_counts_offset
-                    .checked_add((i as u64).checked_mul(KEY_COUNT_STRIDE as u64).ok_or(
-                        PublicationError::ArithmeticOverflow { context: "key_count_write" },
-                    )?)
-                    .ok_or(PublicationError::ArithmeticOverflow { context: "key_count_write" })?;
-            write_at(&mut buf, off, &encode_key_count_record(kc))?;
-        }
-
-        for (i, bl) in normalized_baselines.iter().enumerate() {
-            let off =
-                baseline_offset
-                    .checked_add((i as u64).checked_mul(BASELINE_STRIDE as u64).ok_or(
-                        PublicationError::ArithmeticOverflow { context: "baseline_write" },
-                    )?)
-                    .ok_or(PublicationError::ArithmeticOverflow { context: "baseline_write" })?;
-            write_at(&mut buf, off, &encode_baseline_record(&bl.record))?;
-            write_at(&mut buf, bl.record.request_offset, &bl.raw_request)?;
-            write_at(&mut buf, bl.record.response_offset, &bl.raw_response)?;
-        }
-
-        if let Some(ref pb) = path_bytes {
-            write_at(&mut buf, norm_path_offset, pb)?;
-        }
-
-        let body_sha256 = raw_sha256(&buf[GEN_HEADER_LEN..]);
-        let mut header = GenerationHeader {
-            magic: PAGE_MAGIC,
-            major: FORMAT_MAJOR,
-            minor: FORMAT_MINOR,
-            header_len: GEN_HEADER_LEN as u32,
-            file_len,
-            publication_offset: PUBLICATION_OFFSET,
-            source_offset: SOURCE_OFFSET,
-            coverage_offset: COVERAGE_OFFSET,
-            bank_offset: BANK_OFFSET,
-            completion_offset: COMPLETION_OFFSET,
-            limits_offset: LIMITS_OFFSET,
-            manifest_offset: MANIFEST_OFFSET,
-            accounts_offset,
-            key_counts_offset,
-            baseline_offset,
-            blob_offset,
-            blob_len,
-            key_count: n_u32,
-            baseline_count: b_u32,
-            account_stride: ACCOUNT_STRIDE as u32,
-            manifest_stride: MANIFEST_STRIDE as u32,
-            key_count_stride: KEY_COUNT_STRIDE as u32,
-            baseline_stride: BASELINE_STRIDE as u32,
-            generation: evidence.generation,
-            total_account_data_len,
-            body_sha256,
-            header_sha256: [0u8; 32],
-            normalization_path_offset: norm_path_offset,
-            normalization_path_len: norm_path_len,
-            normalization_node_count: norm_node_count,
-        };
-        let mut header_bytes = encode_header(&header);
-        header.header_sha256 = compute_header_sha256(&header_bytes);
-        header_bytes[192..224].copy_from_slice(&header.header_sha256);
-        buf[..GEN_HEADER_LEN].copy_from_slice(&header_bytes);
-
-        let validated = Self::decode(&buf)?;
-        Ok((buf, validated))
+    for (i, entry) in evidence.manifest.iter().enumerate() {
+        let off = MANIFEST_OFFSET
+            .checked_add(
+                (i as u64)
+                    .checked_mul(MANIFEST_STRIDE as u64)
+                    .ok_or(PublicationError::ArithmeticOverflow { context: "manifest_write" })?,
+            )
+            .ok_or(PublicationError::ArithmeticOverflow { context: "manifest_write" })?;
+        write_at(&mut buf, off, &encode_manifest_entry(entry))?;
     }
+
+    for (i, acc) in normalized_accounts.iter().enumerate() {
+        let off = accounts_offset
+            .checked_add(
+                (i as u64)
+                    .checked_mul(ACCOUNT_STRIDE as u64)
+                    .ok_or(PublicationError::ArithmeticOverflow { context: "account_write" })?,
+            )
+            .ok_or(PublicationError::ArithmeticOverflow { context: "account_write" })?;
+        write_at(&mut buf, off, &encode_account_record(&acc.record))?;
+        if !acc.data.is_empty() {
+            write_at(&mut buf, acc.record.data_offset, &acc.data)?;
+        }
+    }
+
+    for (i, kc) in evidence.key_counts.iter().enumerate() {
+        let off = key_counts_offset
+            .checked_add(
+                (i as u64)
+                    .checked_mul(KEY_COUNT_STRIDE as u64)
+                    .ok_or(PublicationError::ArithmeticOverflow { context: "key_count_write" })?,
+            )
+            .ok_or(PublicationError::ArithmeticOverflow { context: "key_count_write" })?;
+        write_at(&mut buf, off, &encode_key_count_record(kc))?;
+    }
+
+    for (i, bl) in normalized_baselines.iter().enumerate() {
+        let off = baseline_offset
+            .checked_add(
+                (i as u64)
+                    .checked_mul(BASELINE_STRIDE as u64)
+                    .ok_or(PublicationError::ArithmeticOverflow { context: "baseline_write" })?,
+            )
+            .ok_or(PublicationError::ArithmeticOverflow { context: "baseline_write" })?;
+        write_at(&mut buf, off, &encode_baseline_record(&bl.record))?;
+        write_at(&mut buf, bl.record.request_offset, &bl.raw_request)?;
+        write_at(&mut buf, bl.record.response_offset, &bl.raw_response)?;
+    }
+
+    if let Some(ref pb) = path_bytes {
+        write_at(&mut buf, norm_path_offset, pb)?;
+    }
+
+    let body_sha256 = raw_sha256(&buf[GEN_HEADER_LEN..]);
+    let mut header = GenerationHeader {
+        magic: PAGE_MAGIC,
+        major: FORMAT_MAJOR,
+        minor: FORMAT_MINOR,
+        header_len: GEN_HEADER_LEN as u32,
+        file_len,
+        publication_offset: PUBLICATION_OFFSET,
+        source_offset: SOURCE_OFFSET,
+        coverage_offset: COVERAGE_OFFSET,
+        bank_offset: BANK_OFFSET,
+        completion_offset: COMPLETION_OFFSET,
+        limits_offset: LIMITS_OFFSET,
+        manifest_offset: MANIFEST_OFFSET,
+        accounts_offset,
+        key_counts_offset,
+        baseline_offset,
+        blob_offset,
+        blob_len,
+        key_count: n_u32,
+        baseline_count: b_u32,
+        account_stride: ACCOUNT_STRIDE as u32,
+        manifest_stride: MANIFEST_STRIDE as u32,
+        key_count_stride: KEY_COUNT_STRIDE as u32,
+        baseline_stride: BASELINE_STRIDE as u32,
+        generation: evidence.generation,
+        total_account_data_len,
+        body_sha256,
+        header_sha256: [0u8; 32],
+        normalization_path_offset: norm_path_offset,
+        normalization_path_len: norm_path_len,
+        normalization_node_count: norm_node_count,
+    };
+    let mut header_bytes = encode_header(&header);
+    header.header_sha256 = compute_header_sha256(&header_bytes);
+    header_bytes[192..224].copy_from_slice(&header.header_sha256);
+    buf[..GEN_HEADER_LEN].copy_from_slice(&header_bytes);
+
+    let validated = PublicationCodec::decode(&buf)?;
+    Ok((buf, validated))
 }
 
 // ---------------------------------------------------------------------------
@@ -2902,6 +3296,7 @@ fn read_framed_slice<'a>(
     Ok(&bytes[header_end..item_end])
 }
 
+#[cfg(any(test, feature = "producer"))]
 fn write_at(buf: &mut [u8], offset: u64, data: &[u8]) -> Result<(), PublicationError> {
     let buf_len = buf.len() as u64;
     let start = u64_to_usize(offset, "write_at")?;
@@ -2962,4 +3357,419 @@ pub(crate) fn read_array<const N: usize>(
     let mut out = [0u8; N];
     out.copy_from_slice(slice);
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::publication::writer::PublicationWriter;
+
+    fn make_clock_raw(slot: u64) -> Vec<u8> {
+        let mut out = Vec::with_capacity(40);
+        out.extend_from_slice(&slot.to_le_bytes());
+        out.extend_from_slice(&0i64.to_le_bytes());
+        out.extend_from_slice(&1u64.to_le_bytes());
+        out.extend_from_slice(&1u64.to_le_bytes());
+        out.extend_from_slice(&(slot as i64).to_le_bytes());
+        out
+    }
+
+    fn make_bank(slot: u64) -> BankRecord {
+        let created_seq = slot * 10 + 1;
+        let blockmeta_seq = slot * 10 + 3;
+        let processed_seq = slot * 10 + 4;
+        BankRecord {
+            slot,
+            bank_id: slot,
+            parent_slot: slot - 1,
+            parent_bank_id: slot - 1,
+            flags: BANK_FLAG_PARENT_ID_PRESENT,
+            last_blockhash: [(slot & 0xff) as u8; 32],
+            parent_last_blockhash: [((slot - 1) & 0xff) as u8; 32],
+            bank_hash: [0u8; 32],
+            footer_digest: [0u8; 32],
+            created_seq,
+            processed_seq,
+            blockmeta_seq,
+            created_mono_ns: created_seq * 1000,
+            processed_mono_ns: processed_seq * 1000,
+            blockmeta_mono_ns: blockmeta_seq * 1000,
+        }
+    }
+
+    fn make_clock_acc(slot: u64) -> OwnedAccountRecord {
+        let data = make_clock_raw(slot);
+        let seq = slot * 10 + 2;
+        OwnedAccountRecord {
+            record: AccountRecord {
+                key: CLOCK_SYSVAR_KEY,
+                owner: SYSVAR_OWNER,
+                lamports: 1,
+                rent_epoch: 0,
+                data_offset: 0,
+                data_len: 40,
+                last_write_slot: slot,
+                last_write_bank_id: slot,
+                write_version: slot,
+                baseline_observed_slot: 0,
+                baseline_observed_bank_id: 0,
+                covered_observed_seq: seq,
+                signature: [0u8; 64],
+                data_sha256: raw_sha256(&data),
+                state: AccountState::Present,
+                source_kind: AccountSourceKind::CommittedStore,
+                executable: false,
+                flags: ACCOUNT_FLAG_LAST_WRITE_PAIR | ACCOUNT_FLAG_WRITE_VERSION,
+            },
+            data,
+        }
+    }
+
+    #[test]
+    fn p1_14_verified_completion_rejects_unverified_or_inconsistent_facts() {
+        let limits = Limits::hard_limits();
+        let bank = make_bank(100);
+        let manifest = vec![ManifestEntry {
+            key: CLOCK_SYSVAR_KEY,
+            roles: 8192,
+            max_data_len: 40,
+            presence_policy: PresencePolicy::MustPresent,
+            source_class: SourceClass::AmmState,
+        }];
+        let clock_acc = make_clock_acc(100);
+        let kc_one = vec![KeyCountRecord {
+            key: CLOCK_SYSVAR_KEY,
+            admitted: 1,
+            retained: 1,
+            last_ingress_seq: 1002,
+            selected_write_version: 100,
+        }];
+        let kc_zero = vec![KeyCountRecord {
+            key: CLOCK_SYSVAR_KEY,
+            admitted: 0,
+            retained: 0,
+            last_ingress_seq: 0,
+            selected_write_version: 0,
+        }];
+        let events_one = compute_account_events_digest(&[(1002, 1_002_000, clock_acc.clone())])
+            .expect("events_one");
+        let events_empty = compute_account_events_digest(&[]).expect("events_empty");
+        let tx_empty = hash_transactions(&[]).expect("tx_empty");
+        let ent_empty = hash_entries(&[]).expect("ent_empty");
+
+        let valid_facts = CompletionFacts {
+            kind: CompletionKind::BootstrapRoot,
+            account_fence_seq: 1003,
+            signed_callbacks: 0,
+            null_callbacks: 1,
+            expected_transactions: 0,
+            observed_transactions: 0,
+            expected_entries: 0,
+            observed_entries: 0,
+            first_account_seq: 1002,
+            last_account_seq: 1002,
+            duplicate_account_callbacks: 0,
+            parent_publication_id: [0u8; 32],
+            account_events_digest: events_one,
+            transactions_digest: tx_empty,
+            entries_digest: ent_empty,
+            first_account_mono_ns: 1_002_000,
+            last_account_mono_ns: 1_002_000,
+            seal_mono_ns: 1_004_001,
+        };
+
+        // 1. DeltaProof cannot obtain a standalone VerifiedCompletion.
+        let mut delta_facts = valid_facts.clone();
+        delta_facts.kind = CompletionKind::DeltaProof;
+        assert!(matches!(
+            VerifiedCompletion::verify(
+                &delta_facts,
+                &bank,
+                &manifest,
+                &kc_one,
+                std::slice::from_ref(&clock_acc),
+                &limits,
+            ),
+            Err(PublicationError::InvalidCompletionRecord { .. })
+        ));
+
+        // 2. Missing delta_accounts relative to key_counts must fail.
+        assert!(matches!(
+            VerifiedCompletion::verify(&valid_facts, &bank, &manifest, &kc_one, &[], &limits),
+            Err(PublicationError::InvalidCompletionRecord { .. })
+        ));
+
+        // 3. Zero-write completion with fabricated non-empty account_events_digest must fail.
+        let mut zero_bad_digest = valid_facts.clone();
+        zero_bad_digest.null_callbacks = 0;
+        zero_bad_digest.first_account_seq = 0;
+        zero_bad_digest.last_account_seq = 0;
+        zero_bad_digest.first_account_mono_ns = 0;
+        zero_bad_digest.last_account_mono_ns = 0;
+        zero_bad_digest.account_events_digest = [0x99u8; 32];
+        assert!(matches!(
+            VerifiedCompletion::verify(&zero_bad_digest, &bank, &manifest, &kc_zero, &[], &limits),
+            Err(PublicationError::DigestMismatch { section: "account_events" })
+        ));
+
+        // 4. Zero-write with real empty digest succeeds and derives checks == COMPLETION_CHECKS_FULL.
+        let mut zero_ok = zero_bad_digest;
+        zero_ok.account_events_digest = events_empty;
+        let vc_zero =
+            VerifiedCompletion::verify(&zero_ok, &bank, &manifest, &kc_zero, &[], &limits)
+                .expect("valid zero-write facts should verify");
+        assert_eq!(vc_zero.checks(), COMPLETION_CHECKS_FULL);
+
+        // 5. Non-zero callbacks with all-zero events digest must fail.
+        let mut bad_events = valid_facts.clone();
+        bad_events.account_events_digest = [0u8; 32];
+        assert!(matches!(
+            VerifiedCompletion::verify(
+                &bad_events,
+                &bank,
+                &manifest,
+                &kc_one,
+                std::slice::from_ref(&clock_acc),
+                &limits,
+            ),
+            Err(PublicationError::DigestMismatch { section: "account_events" })
+        ));
+
+        // 6. Zero transactions with bogus transactions_digest must fail.
+        let mut bad_tx = valid_facts.clone();
+        bad_tx.transactions_digest = [0x11u8; 32];
+        assert!(matches!(
+            VerifiedCompletion::verify(
+                &bad_tx,
+                &bank,
+                &manifest,
+                &kc_one,
+                std::slice::from_ref(&clock_acc),
+                &limits,
+            ),
+            Err(PublicationError::DigestMismatch { section: "transactions" })
+        ));
+
+        // 7. seal_mono_ns earlier than processed_mono_ns must fail.
+        let mut bad_seal = valid_facts.clone();
+        bad_seal.seal_mono_ns = bank.processed_mono_ns - 1;
+        assert!(matches!(
+            VerifiedCompletion::verify(
+                &bad_seal,
+                &bank,
+                &manifest,
+                &kc_one,
+                std::slice::from_ref(&clock_acc),
+                &limits,
+            ),
+            Err(PublicationError::InvalidCompletionRecord { .. })
+        ));
+
+        // 8. VerifiedCompletion bound to bank 100 cannot be substituted into bank 101 PublicationInputs.
+        let vc_100 = VerifiedCompletion::verify(
+            &valid_facts,
+            &bank,
+            &manifest,
+            &kc_one,
+            std::slice::from_ref(&clock_acc),
+            &limits,
+        )
+        .expect("valid bank 100 completion");
+        let req = b"{}".to_vec();
+        let resp = b"{}".to_vec();
+        let bad_sub_inputs = PublicationInputs {
+            generation: 1,
+            source: SourceRecord {
+                major: FORMAT_MAJOR,
+                minor: FORMAT_MINOR,
+                flags: 0,
+                source_uuid: [0x07u8; 16],
+                os_boot_id: [0x08u8; 16],
+                genesis_hash: [0x09u8; 32],
+                validator_identity: [0x0au8; 32],
+                validator_git: [0x0bu8; 20],
+                plugin_git: [0x0cu8; 20],
+                build_manifest_hash: [0x0du8; 32],
+                runtime_profile_hash: [0u8; 32],
+                deployment_binding_hash: [0x0fu8; 32],
+                source_start_mono_ns: 1,
+            },
+            coverage_epoch: 1,
+            activation_slot_exclusive: 97,
+            activation_seq: 1,
+            registration_request_id: 1,
+            coverage_flags: COVERAGE_FLAG_FULL_MANIFEST_PRE_DROP,
+            anchor_slot: 101,
+            anchor_bank_id: 101,
+            anchor_last_blockhash: [0x65u8; 32],
+            limits,
+            bank: make_bank(101),
+            completion: vc_100,
+            manifest,
+            accounts: vec![make_clock_acc(101)],
+            key_counts: kc_one,
+            baselines: vec![OwnedBaselineBatch {
+                record: BaselineBatchRecord {
+                    batch_id: 0,
+                    context_slot: 99,
+                    resolved_bank_id: 99,
+                    first_key_index: 0,
+                    key_count: 1,
+                    request_offset: 0,
+                    request_len: req.len() as u64,
+                    response_offset: 0,
+                    response_len: resp.len() as u64,
+                    request_sha256: raw_sha256(&req),
+                    response_sha256: raw_sha256(&resp),
+                },
+                raw_request: req,
+                raw_response: resp,
+            }],
+            path_proof: Some(PathProof { nodes: Vec::new() }),
+            published_mono_ns: 1_014_002,
+            publish_ingress_high_seq: 1014,
+            revocation_epoch: 1,
+        };
+        assert!(matches!(
+            VerifiedPublication::verify(bad_sub_inputs),
+            Err(PublicationError::DigestMismatch { section: "verified_completion_bank" })
+        ));
+    }
+
+    #[test]
+    fn g8_verified_publication_reencode_matches_golden_fixtures() {
+        let fixture_dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/publication_v2");
+        let boot_fixture =
+            fs::read(fixture_dir.join("G8-bootstrap.bin")).expect("read G8-bootstrap.bin");
+        let desc_fixture =
+            fs::read(fixture_dir.join("G8-descendant.bin")).expect("read G8-descendant.bin");
+
+        let decoded_boot = PublicationCodec::decode(&boot_fixture).expect("decode G8 bootstrap");
+        let decoded_desc = PublicationCodec::decode(&desc_fixture).expect("decode G8 descendant");
+
+        // Rebuild G8 BootstrapRoot via VerifiedCompletion::verify -> VerifiedPublication::verify -> verify_and_prepare.
+        let boot_comp = decoded_boot.completion();
+        let boot_path = decoded_boot.path_proof().expect("bootstrap path proof").clone();
+        let boot_delta = boot_path.nodes.last().expect("last path node").delta_accounts.clone();
+        let boot_facts = CompletionFacts {
+            kind: CompletionKind::BootstrapRoot,
+            account_fence_seq: boot_comp.account_fence_seq,
+            signed_callbacks: boot_comp.signed_callbacks,
+            null_callbacks: boot_comp.null_callbacks,
+            expected_transactions: boot_comp.expected_transactions,
+            observed_transactions: boot_comp.observed_transactions,
+            expected_entries: boot_comp.expected_entries,
+            observed_entries: boot_comp.observed_entries,
+            first_account_seq: boot_comp.first_account_seq,
+            last_account_seq: boot_comp.last_account_seq,
+            duplicate_account_callbacks: boot_comp.duplicate_account_callbacks,
+            parent_publication_id: [0u8; 32],
+            account_events_digest: boot_comp.account_events_digest,
+            transactions_digest: boot_comp.transactions_digest,
+            entries_digest: boot_comp.entries_digest,
+            first_account_mono_ns: boot_comp.first_account_mono_ns,
+            last_account_mono_ns: boot_comp.last_account_mono_ns,
+            seal_mono_ns: boot_comp.seal_mono_ns,
+        };
+        let boot_vc = VerifiedCompletion::verify(
+            &boot_facts,
+            decoded_boot.bank(),
+            decoded_boot.manifest(),
+            decoded_boot.key_counts(),
+            &boot_delta,
+            decoded_boot.limits(),
+        )
+        .expect("verify G8 bootstrap completion");
+        let boot_vp = VerifiedPublication::verify(PublicationInputs {
+            generation: decoded_boot.identity().generation,
+            source: *decoded_boot.source(),
+            coverage_epoch: decoded_boot.coverage().coverage_epoch,
+            activation_slot_exclusive: decoded_boot.coverage().activation_slot_exclusive,
+            activation_seq: decoded_boot.coverage().activation_seq,
+            registration_request_id: decoded_boot.coverage().registration_request_id,
+            coverage_flags: decoded_boot.coverage().flags,
+            anchor_slot: decoded_boot.coverage().anchor_slot,
+            anchor_bank_id: decoded_boot.coverage().anchor_bank_id,
+            anchor_last_blockhash: decoded_boot.coverage().anchor_last_blockhash,
+            limits: *decoded_boot.limits(),
+            bank: *decoded_boot.bank(),
+            completion: boot_vc,
+            manifest: decoded_boot.manifest().to_vec(),
+            accounts: decoded_boot.accounts().to_vec(),
+            key_counts: decoded_boot.key_counts().to_vec(),
+            baselines: decoded_boot.baselines().to_vec(),
+            path_proof: Some(boot_path),
+            published_mono_ns: decoded_boot.publication().published_mono_ns,
+            publish_ingress_high_seq: decoded_boot.publication().publish_ingress_high_seq,
+            revocation_epoch: decoded_boot.publication().revocation_epoch,
+        })
+        .expect("verify G8 bootstrap publication");
+        let boot_prep = PublicationWriter::verify_and_prepare(boot_vp).expect("prepare bootstrap");
+        assert_eq!(boot_prep.as_bytes(), boot_fixture.as_slice());
+
+        // Rebuild G8 Descendant via VerifiedCompletion::verify -> VerifiedPublication::verify -> verify_and_prepare.
+        let desc_comp = decoded_desc.completion();
+        let desc_delta = vec![decoded_desc.accounts()[2].clone()];
+        let mut desc_delta_canon = desc_delta;
+        desc_delta_canon[0].record.data_offset = 0;
+        let desc_facts = CompletionFacts {
+            kind: CompletionKind::Descendant,
+            account_fence_seq: desc_comp.account_fence_seq,
+            signed_callbacks: desc_comp.signed_callbacks,
+            null_callbacks: desc_comp.null_callbacks,
+            expected_transactions: desc_comp.expected_transactions,
+            observed_transactions: desc_comp.observed_transactions,
+            expected_entries: desc_comp.expected_entries,
+            observed_entries: desc_comp.observed_entries,
+            first_account_seq: desc_comp.first_account_seq,
+            last_account_seq: desc_comp.last_account_seq,
+            duplicate_account_callbacks: desc_comp.duplicate_account_callbacks,
+            parent_publication_id: decoded_boot.identity().publication_id,
+            account_events_digest: desc_comp.account_events_digest,
+            transactions_digest: desc_comp.transactions_digest,
+            entries_digest: desc_comp.entries_digest,
+            first_account_mono_ns: desc_comp.first_account_mono_ns,
+            last_account_mono_ns: desc_comp.last_account_mono_ns,
+            seal_mono_ns: desc_comp.seal_mono_ns,
+        };
+        let desc_vc = VerifiedCompletion::verify(
+            &desc_facts,
+            decoded_desc.bank(),
+            decoded_desc.manifest(),
+            decoded_desc.key_counts(),
+            &desc_delta_canon,
+            decoded_desc.limits(),
+        )
+        .expect("verify G8 descendant completion");
+        let desc_vp = VerifiedPublication::verify(PublicationInputs {
+            generation: decoded_desc.identity().generation,
+            source: *decoded_desc.source(),
+            coverage_epoch: decoded_desc.coverage().coverage_epoch,
+            activation_slot_exclusive: decoded_desc.coverage().activation_slot_exclusive,
+            activation_seq: decoded_desc.coverage().activation_seq,
+            registration_request_id: decoded_desc.coverage().registration_request_id,
+            coverage_flags: decoded_desc.coverage().flags,
+            anchor_slot: decoded_desc.coverage().anchor_slot,
+            anchor_bank_id: decoded_desc.coverage().anchor_bank_id,
+            anchor_last_blockhash: decoded_desc.coverage().anchor_last_blockhash,
+            limits: *decoded_desc.limits(),
+            bank: *decoded_desc.bank(),
+            completion: desc_vc,
+            manifest: decoded_desc.manifest().to_vec(),
+            accounts: decoded_desc.accounts().to_vec(),
+            key_counts: decoded_desc.key_counts().to_vec(),
+            baselines: decoded_desc.baselines().to_vec(),
+            path_proof: None,
+            published_mono_ns: decoded_desc.publication().published_mono_ns,
+            publish_ingress_high_seq: decoded_desc.publication().publish_ingress_high_seq,
+            revocation_epoch: decoded_desc.publication().revocation_epoch,
+        })
+        .expect("verify G8 descendant publication");
+        let desc_prep = PublicationWriter::verify_and_prepare(desc_vp).expect("prepare descendant");
+        assert_eq!(desc_prep.as_bytes(), desc_fixture.as_slice());
+    }
 }

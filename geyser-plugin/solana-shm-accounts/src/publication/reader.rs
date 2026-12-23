@@ -157,7 +157,7 @@ impl SourceHealthHandle {
         self.check_freshness_inner(
             snapshot,
             keys,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-util"))]
             None,
         )
     }
@@ -166,7 +166,7 @@ impl SourceHealthHandle {
         &self,
         snapshot: &FrozenExecutionSnapshot,
         keys: &[[u8; 32]],
-        #[cfg(test)] mut after_key_scan: Option<&mut dyn FnMut(usize)>,
+        #[cfg(any(test, feature = "test-util"))] mut after_key_scan: Option<&mut dyn FnMut(usize)>,
     ) -> Result<FreshnessReceipt, SnapshotError> {
         if self.control.source_uuid() != self.expected_source_uuid
             || self.control.os_boot_id() != self.expected_os_boot_id
@@ -225,7 +225,7 @@ impl SourceHealthHandle {
                 }
             }
 
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-util"))]
             if let Some(cb) = after_key_scan.as_mut() {
                 cb(_attempt);
             }
@@ -422,8 +422,10 @@ impl FrozenExecutionSnapshot {
         health.check_freshness(self, keys)
     }
 
-    #[cfg(test)]
-    pub(crate) fn check_freshness_with_hook(
+    /// Checks live source health with a deterministic hook fired after each key watermark scan
+    /// (only available behind `test-util` or `#[cfg(test)]`).
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn check_freshness_with_hook(
         &self,
         keys: &[[u8; 32]],
         after_key_scan: &mut dyn FnMut(usize),
@@ -514,8 +516,9 @@ impl PublicationClientConfig {
 
 /// Optional synchronization callbacks fired at the four §2.1.7 / G10 acquire boundaries.
 ///
-/// These hooks only observe or pause execution between steps; they cannot weaken or skip
-/// any validation, pin, digest, or freshness check.
+/// Only available behind the non-default `test-util` feature (or `#[cfg(test)]`) so test
+/// synchronization hooks are absent from production builds.
+#[cfg(any(test, feature = "test-util"))]
 #[derive(Default)]
 pub struct AcquireHooks<'a> {
     pub after_acquire_head: Option<&'a mut dyn FnMut(u64)>,
@@ -685,15 +688,29 @@ impl PublicationClient {
         &self,
         expected: &LsManifest,
     ) -> Result<Arc<FrozenExecutionSnapshot>, PublicationError> {
-        let mut hooks = AcquireHooks::default();
-        self.acquire_latest_with_hooks(expected, &mut hooks)
+        self.acquire_latest_inner(
+            expected,
+            #[cfg(any(test, feature = "test-util"))]
+            &mut AcquireHooks::default(),
+        )
     }
 
     /// Same as [`Self::acquire_latest`], with optional boundary hooks for deterministic concurrency tests.
+    ///
+    /// Only available behind the non-default `test-util` feature (or `#[cfg(test)]`).
+    #[cfg(any(test, feature = "test-util"))]
     pub fn acquire_latest_with_hooks(
         &self,
         expected: &LsManifest,
         hooks: &mut AcquireHooks<'_>,
+    ) -> Result<Arc<FrozenExecutionSnapshot>, PublicationError> {
+        self.acquire_latest_inner(expected, hooks)
+    }
+
+    fn acquire_latest_inner(
+        &self,
+        expected: &LsManifest,
+        #[cfg(any(test, feature = "test-util"))] hooks: &mut AcquireHooks<'_>,
     ) -> Result<Arc<FrozenExecutionSnapshot>, PublicationError> {
         if self.health.control.manifest_digest() != expected.manifest_digest() {
             return Err(PublicationError::ManifestMismatch);
@@ -713,6 +730,7 @@ impl PublicationClient {
             self.validate_control_before_pin(&ctrl_before)?;
             let gen_num = ctrl_before.latest_generation;
 
+            #[cfg(any(test, feature = "test-util"))]
             if let Some(cb) = hooks.after_acquire_head.as_mut() {
                 cb(gen_num);
             }
@@ -734,6 +752,7 @@ impl PublicationClient {
                 }
             };
 
+            #[cfg(any(test, feature = "test-util"))]
             if let Some(cb) = hooks.after_pin.as_mut() {
                 cb(gen_num, pin_ack.pin_id);
             }
@@ -758,6 +777,7 @@ impl PublicationClient {
                 }
             };
 
+            #[cfg(any(test, feature = "test-util"))]
             if let Some(cb) = hooks.after_copy.as_mut() {
                 cb(gen_num);
             }
@@ -801,6 +821,7 @@ impl PublicationClient {
                 return Err(err);
             }
 
+            #[cfg(any(test, feature = "test-util"))]
             if let Some(cb) = hooks.before_release_pin.as_mut() {
                 cb(gen_num, pin_ack.pin_id);
             }
@@ -1009,8 +1030,8 @@ mod tests {
     use std::time::Duration;
 
     use crate::publication::codec::{
-        CompletionEvidence, PublicationEvidence, compute_account_events_digest,
-        compute_delta_digest, compute_key_counts_digest,
+        CompletionFacts, PublicationInputs, VerifiedCompletion, VerifiedPublication,
+        compute_account_events_digest, compute_delta_digest, compute_key_counts_digest,
     };
     use crate::publication::control::{current_euid, monotonic_now_ns};
     use crate::publication::error::{PublicationError, SnapshotError};
@@ -1123,7 +1144,7 @@ mod tests {
         }
     }
 
-    fn make_bootstrap_evidence(limits: Limits) -> PublicationEvidence {
+    fn make_bootstrap_inputs(limits: Limits) -> PublicationInputs {
         let g1_key = [0x01u8; 32];
         let g2_key = [0x04u8; 32];
         let source = SourceRecord {
@@ -1296,7 +1317,31 @@ mod tests {
             raw_response: resp,
         }];
 
-        PublicationEvidence {
+        let facts = CompletionFacts {
+            kind: CompletionKind::BootstrapRoot,
+            account_fence_seq: 1003,
+            signed_callbacks: 0,
+            null_callbacks: 1,
+            expected_transactions: 0,
+            observed_transactions: 0,
+            expected_entries: 0,
+            observed_entries: 0,
+            first_account_seq: 1002,
+            last_account_seq: 1002,
+            duplicate_account_callbacks: 0,
+            parent_publication_id: [0u8; 32],
+            account_events_digest: events_100,
+            transactions_digest: tx_empty,
+            entries_digest: ent_empty,
+            first_account_mono_ns: 1_002_000,
+            last_account_mono_ns: 1_002_000,
+            seal_mono_ns: 1_004_001,
+        };
+        let verified_completion =
+            VerifiedCompletion::verify(&facts, &bank_100, &manifest, &kc_100, &delta_100, &limits)
+                .expect("verify bootstrap completion");
+
+        PublicationInputs {
             generation: 1,
             source,
             coverage_epoch: 1,
@@ -1309,27 +1354,7 @@ mod tests {
             anchor_last_blockhash: [0x64u8; 32],
             limits,
             bank: bank_100,
-            completion: CompletionEvidence {
-                kind: CompletionKind::BootstrapRoot,
-                account_fence_seq: 1003,
-                signed_callbacks: 0,
-                null_callbacks: 1,
-                expected_transactions: 0,
-                observed_transactions: 0,
-                expected_entries: 0,
-                observed_entries: 0,
-                first_account_seq: 1002,
-                last_account_seq: 1002,
-                duplicate_account_callbacks: 0,
-                parent_publication_id: [0u8; 32],
-                account_events_digest: events_100,
-                transactions_digest: tx_empty,
-                entries_digest: ent_empty,
-                delta_digest: delta_100_digest,
-                first_account_mono_ns: 1_002_000,
-                last_account_mono_ns: 1_002_000,
-                seal_mono_ns: 1_004_001,
-            },
+            completion: verified_completion,
             manifest,
             accounts: vec![g1_acc, g2_acc, clock_100],
             key_counts: kc_100.clone(),
@@ -1348,13 +1373,18 @@ mod tests {
         }
     }
 
-    fn sync_watermarks(writer: &PublicationWriter, ev: &PublicationEvidence) {
+    fn sync_watermarks(writer: &PublicationWriter, ev: &PublicationInputs) {
         for acc in &ev.accounts {
             writer
                 .update_watermark(&acc.record.key, acc.record.covered_observed_seq, ev.bank.slot)
                 .expect("update watermark");
         }
         writer.update_heartbeat(monotonic_now_ns().expect("monotonic clock"));
+    }
+
+    fn prepare_inputs(inputs: PublicationInputs) -> crate::publication::writer::PreparedGeneration {
+        let verified = VerifiedPublication::verify(inputs).expect("verify publication");
+        PublicationWriter::verify_and_prepare(verified).expect("prepare generation")
     }
 
     fn wait_for_marker(path: &Path, timeout: Duration) {
@@ -1368,7 +1398,7 @@ mod tests {
     #[test]
     fn p1_01_freshness_rejects_when_both_scans_observe_high_water_change() {
         let sandbox = ReaderSandbox::new("p101");
-        let ev = make_bootstrap_evidence(Limits::hard_limits());
+        let ev = make_bootstrap_inputs(Limits::hard_limits());
         let socket_path = sandbox.path().join("c.sock");
         let writer = PublicationWriter::create(PublicationWriterConfig {
             data_root: sandbox.path().join("d"),
@@ -1382,16 +1412,18 @@ mod tests {
         })
         .expect("create writer");
         sync_watermarks(&writer, &ev);
-        let prep = PublicationWriter::verify_and_prepare(&ev).expect("prepare gen 1");
+        let manifest = LsManifest::new(ev.manifest.clone(), &ev.limits).expect("manifest");
+        let source = ev.source;
+        let epoch = ev.coverage_epoch;
+        let prep = prepare_inputs(ev);
         writer.publish(prep).expect("publish gen 1");
 
-        let manifest = LsManifest::new(ev.manifest.clone(), &ev.limits).expect("manifest");
         let client = PublicationClient::connect(PublicationClientConfig::with_defaults(
             writer.coverage_dir().to_path_buf(),
             socket_path,
-            ev.source.source_uuid,
-            ev.source.os_boot_id,
-            ev.coverage_epoch,
+            source.source_uuid,
+            source.os_boot_id,
+            epoch,
         ))
         .expect("connect reader");
 
@@ -1445,7 +1477,7 @@ mod tests {
     #[test]
     fn p1_09_freshness_detects_server_closing_only_this_reader() {
         let sandbox = ReaderSandbox::new("p109srv");
-        let ev = make_bootstrap_evidence(Limits::hard_limits());
+        let ev = make_bootstrap_inputs(Limits::hard_limits());
         let socket_path = sandbox.path().join("c.sock");
         let writer = PublicationWriter::create(PublicationWriterConfig {
             data_root: sandbox.path().join("d"),
@@ -1459,16 +1491,18 @@ mod tests {
         })
         .expect("create writer");
         sync_watermarks(&writer, &ev);
-        let prep = PublicationWriter::verify_and_prepare(&ev).expect("prepare gen 1");
+        let manifest = LsManifest::new(ev.manifest.clone(), &ev.limits).expect("manifest");
+        let source = ev.source;
+        let epoch = ev.coverage_epoch;
+        let prep = prepare_inputs(ev);
         writer.publish(prep).expect("publish gen 1");
 
-        let manifest = LsManifest::new(ev.manifest.clone(), &ev.limits).expect("manifest");
         let client_a = PublicationClient::connect(PublicationClientConfig::with_defaults(
             writer.coverage_dir().to_path_buf(),
             socket_path.clone(),
-            ev.source.source_uuid,
-            ev.source.os_boot_id,
-            ev.coverage_epoch,
+            source.source_uuid,
+            source.os_boot_id,
+            epoch,
         ))
         .expect("connect reader A");
         let ids_after_a = writer.active_reader_session_ids_for_test().expect("session ids after A");
@@ -1478,9 +1512,9 @@ mod tests {
         let client_b = PublicationClient::connect(PublicationClientConfig::with_defaults(
             writer.coverage_dir().to_path_buf(),
             socket_path,
-            ev.source.source_uuid,
-            ev.source.os_boot_id,
-            ev.coverage_epoch,
+            source.source_uuid,
+            source.os_boot_id,
+            epoch,
         ))
         .expect("connect reader B");
 
@@ -1524,7 +1558,7 @@ mod tests {
 
         if env::var(CHILD_ENV).is_ok() {
             let root = PathBuf::from(env::var(DIR_ENV).expect("sandbox dir env"));
-            let ev = make_bootstrap_evidence(Limits::hard_limits());
+            let ev = make_bootstrap_inputs(Limits::hard_limits());
             let writer = PublicationWriter::create(PublicationWriterConfig {
                 data_root: root.join("d"),
                 socket_path: root.join("c.sock"),
@@ -1537,7 +1571,7 @@ mod tests {
             })
             .expect("child create writer");
             sync_watermarks(&writer, &ev);
-            let prep = PublicationWriter::verify_and_prepare(&ev).expect("child prepare");
+            let prep = prepare_inputs(ev);
             writer.publish(prep).expect("child publish");
             fs::write(root.join("cov_dir"), writer.coverage_dir().to_string_lossy().as_bytes())
                 .expect("write coverage dir path");
@@ -1564,7 +1598,7 @@ mod tests {
         let cov_dir = PathBuf::from(
             fs::read_to_string(sandbox.path().join("cov_dir")).expect("read coverage dir path"),
         );
-        let ev = make_bootstrap_evidence(Limits::hard_limits());
+        let ev = make_bootstrap_inputs(Limits::hard_limits());
         let manifest = LsManifest::new(ev.manifest.clone(), &ev.limits).expect("manifest");
         let mut cfg = PublicationClientConfig::with_defaults(
             cov_dir,
@@ -1604,7 +1638,7 @@ mod tests {
     fn p2_03_three_concurrent_acquires_enforce_snapshot_count_cap() {
         let sandbox = ReaderSandbox::new("p203cnt");
         let limits = Limits::hard_limits();
-        let ev = make_bootstrap_evidence(limits);
+        let ev = make_bootstrap_inputs(limits);
         let socket_path = sandbox.path().join("c.sock");
         let writer = PublicationWriter::create(PublicationWriterConfig {
             data_root: sandbox.path().join("d"),
@@ -1618,16 +1652,18 @@ mod tests {
         })
         .expect("create writer");
         sync_watermarks(&writer, &ev);
-        let prep = PublicationWriter::verify_and_prepare(&ev).expect("prepare gen 1");
+        let manifest = Arc::new(LsManifest::new(ev.manifest.clone(), &limits).expect("manifest"));
+        let source = ev.source;
+        let epoch = ev.coverage_epoch;
+        let prep = prepare_inputs(ev);
         writer.publish(prep).expect("publish gen 1");
 
-        let manifest = Arc::new(LsManifest::new(ev.manifest.clone(), &limits).expect("manifest"));
         let mut cfg = PublicationClientConfig::with_defaults(
             writer.coverage_dir().to_path_buf(),
             socket_path,
-            ev.source.source_uuid,
-            ev.source.os_boot_id,
-            ev.coverage_epoch,
+            source.source_uuid,
+            source.os_boot_id,
+            epoch,
         );
         cfg.max_retained_snapshots = 2;
         let client = Arc::new(PublicationClient::connect(cfg).expect("connect client"));
@@ -1682,7 +1718,7 @@ mod tests {
     fn p2_03_three_concurrent_acquires_enforce_bytes_cap_and_refund_on_failure() {
         let sandbox = ReaderSandbox::new("p203byt");
         let limits = Limits::hard_limits();
-        let ev = make_bootstrap_evidence(limits);
+        let ev = make_bootstrap_inputs(limits);
         let socket_path = sandbox.path().join("c.sock");
         let writer = PublicationWriter::create(PublicationWriterConfig {
             data_root: sandbox.path().join("d"),
@@ -1696,17 +1732,19 @@ mod tests {
         })
         .expect("create writer");
         sync_watermarks(&writer, &ev);
-        let prep = PublicationWriter::verify_and_prepare(&ev).expect("prepare gen 1");
+        let manifest = Arc::new(LsManifest::new(ev.manifest.clone(), &limits).expect("manifest"));
+        let source = ev.source;
+        let epoch = ev.coverage_epoch;
+        let prep = prepare_inputs(ev);
         let single_file_len = prep.file_len() as usize;
         writer.publish(prep).expect("publish gen 1");
 
-        let manifest = Arc::new(LsManifest::new(ev.manifest.clone(), &limits).expect("manifest"));
         let mut cfg = PublicationClientConfig::with_defaults(
             writer.coverage_dir().to_path_buf(),
             socket_path,
-            ev.source.source_uuid,
-            ev.source.os_boot_id,
-            ev.coverage_epoch,
+            source.source_uuid,
+            source.os_boot_id,
+            epoch,
         );
         // Allow 4 snapshot slots so threads pass slot reservation and contend strictly on bytes cap (2x file_len).
         cfg.max_retained_snapshots = 4;

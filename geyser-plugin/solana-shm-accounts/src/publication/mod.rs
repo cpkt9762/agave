@@ -1,4 +1,38 @@
 //! Versioned immutable SHM publication format `lsb-shm-v2.0`.
+//!
+//! # Security & Construction Boundary (P1-14)
+//!
+//! Under the default feature set, callers cannot construct a [`VerifiedCompletion`],
+//! [`VerifiedPublication`], [`ValidatedPage`], or [`PreparedGeneration`] with public struct fields
+//! or synthesize a `COMPLETION_CHECKS_FULL` page:
+//!
+//! ```compile_fail
+//! use solana_shm_accounts::publication::VerifiedCompletion;
+//! let _ = VerifiedCompletion { checks: 0x1ff };
+//! ```
+//!
+//! ```compile_fail
+//! use solana_shm_accounts::publication::VerifiedPublication;
+//! let _ = VerifiedPublication { bytes: Vec::new() };
+//! ```
+//!
+//! ```compile_fail
+//! // Writer and producer-only constructors are not reachable under default features.
+//! use solana_shm_accounts::publication::PublicationWriter;
+//! let _ = std::any::type_name::<PublicationWriter>();
+//! ```
+//!
+//! ```compile_fail
+//! // Test hooks are gated behind the non-default `test-util` feature.
+//! use solana_shm_accounts::publication::AcquireHooks;
+//! let _ = AcquireHooks::default();
+//! ```
+//!
+//! ```compile_fail
+//! // Unverified public-field evidence types cannot be constructed to forge COMPLETION_CHECKS_FULL.
+//! use solana_shm_accounts::publication::CompletionEvidence;
+//! let _ = std::any::type_name::<CompletionEvidence>();
+//! ```
 
 pub mod codec;
 pub mod control;
@@ -8,10 +42,14 @@ pub mod layout;
 pub mod reader;
 pub mod writer;
 
-pub use codec::{CompletionEvidence, PublicationCodec, PublicationEvidence, ValidatedPage};
+#[cfg(any(test, feature = "producer"))]
+pub use codec::{CompletionFacts, PublicationInputs};
+pub use codec::{PublicationCodec, ValidatedPage, VerifiedCompletion, VerifiedPublication};
+#[cfg(any(test, feature = "producer"))]
+pub use control::ControlRegionWriter;
 pub use control::{
-    ControlRegionReader, ControlRegionWriter, ControlSnapshot, FileIdentity, IpcFrameHeader,
-    PeerHealthProbe, PinAck, PinClient, current_euid, monotonic_now_ns,
+    ControlRegionReader, ControlSnapshot, FileIdentity, IpcFrameHeader, PeerHealthProbe, PinAck,
+    PinClient, current_euid, monotonic_now_ns,
 };
 pub use error::{Invalidation, IpcErrorCode, PublicationError, SnapshotError};
 pub use identity::{
@@ -27,8 +65,12 @@ pub use layout::{
     IPC_MAGIC, IpcOpcode, Limits, PAGE_MAGIC, PresencePolicy, SYSVAR_OWNER, SourceClass, align64,
     align4096,
 };
+#[cfg(any(test, feature = "test-util"))]
+pub use reader::AcquireHooks;
 pub use reader::{
-    AcquireHooks, FrozenAccount, FrozenAccountRef, FrozenExecutionSnapshot, LsManifest,
-    PublicationClient, PublicationClientConfig, SourceHealthHandle,
+    FrozenAccount, FrozenAccountRef, FrozenExecutionSnapshot, LsManifest, PublicationClient,
+    PublicationClientConfig, SourceHealthHandle,
 };
-pub use writer::{PreparedGeneration, PublicationWriter, PublicationWriterConfig};
+pub use writer::PreparedGeneration;
+#[cfg(any(test, feature = "producer"))]
+pub use writer::{PublicationWriter, PublicationWriterConfig};

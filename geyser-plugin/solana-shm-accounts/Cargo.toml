@@ -5,6 +5,11 @@ name = "solana-shm-accounts"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+default = []
+producer = []
+test-util = ["producer"]
+
 [dependencies]
 memmap2 = "0.9"
 crossbeam-utils = "0.8"

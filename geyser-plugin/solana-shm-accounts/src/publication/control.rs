@@ -1,30 +1,43 @@
 //! Control region mmap (`LSBCTRL2`) and local Unix `SOCK_STREAM` IPC / Pin protocol (§2.1.1, §2.1.7, §2.2.2).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(any(test, feature = "test-util"))]
+use std::collections::HashSet;
+#[cfg(any(test, feature = "producer"))]
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
+#[cfg(any(test, feature = "producer"))]
+use std::os::unix::net::UnixListener;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+#[cfg(any(test, feature = "producer"))]
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+#[cfg(any(test, feature = "producer"))]
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use memmap2::{MmapOptions, MmapRaw};
 
+#[cfg(any(test, feature = "producer"))]
+use crate::publication::codec::encode_source;
 use crate::publication::codec::{
-    decode_limits, decode_source, encode_source, is_all_zero, read_array, read_u16, read_u32,
-    read_u64,
+    decode_limits, decode_source, read_array, read_u16, read_u32, read_u64,
 };
 use crate::publication::error::{Invalidation, IpcErrorCode, PublicationError};
-use crate::publication::identity::{SourceRecord, domain_hash, encode_limits_bytes, schema_id};
+#[cfg(any(test, feature = "producer"))]
+use crate::publication::identity::encode_limits_bytes;
+use crate::publication::identity::{SourceRecord, domain_hash, schema_id};
+#[cfg(any(test, feature = "producer"))]
+use crate::publication::layout::usize_to_u32;
 use crate::publication::layout::{
     CTRL_HEADER_LEN, CTRL_MAGIC, ControlState, FORMAT_MAJOR, FORMAT_MINOR,
     HARD_LIMIT_MANIFEST_KEYS, IPC_ERROR_OPCODE, IPC_HEADER_LEN, IPC_MAGIC,
     IPC_MAX_ERROR_DETAIL_LEN, IpcOpcode, LIMITS_RECORD_LEN, Limits, SOURCE_RECORD_LEN,
-    WATERMARK_OFFSET, WATERMARK_STRIDE, align4096, u64_to_usize, usize_to_u32, usize_to_u64,
+    WATERMARK_OFFSET, WATERMARK_STRIDE, align4096, u64_to_usize, usize_to_u64,
 };
 
 #[cfg(not(all(target_has_atomic = "64", target_endian = "little")))]
@@ -258,6 +271,8 @@ pub fn peer_effective_uid(stream: &UnixStream) -> Result<u32, PublicationError> 
 ///
 /// Uses [`MmapRaw`] so no `&[u8]` / `&mut [u8]` slice ever aliases the concurrently mutated
 /// atomic slots in the `MAP_SHARED` mapping.
+/// Only available behind the non-default `producer` feature (or `#[cfg(test)]`).
+#[cfg(any(test, feature = "producer"))]
 #[derive(Debug)]
 pub struct ControlRegionWriter {
     mmap: MmapRaw,
@@ -270,6 +285,7 @@ pub struct ControlRegionWriter {
     keys: Vec<[u8; 32]>,
 }
 
+#[cfg(any(test, feature = "producer"))]
 impl ControlRegionWriter {
     /// Creates a brand-new `control.shm` using `create-new` semantics (never overwrites an existing inode).
     pub fn create_new(
@@ -747,6 +763,7 @@ fn read_control_snapshot_from_raw(base: *const u8, len: usize) -> ControlSnapsho
 /// - `offset` must be a multiple of 8 with `offset + 8 <= len`.
 /// - The 8 bytes at `base.add(offset)` must be initialized and accessed exclusively via 64-bit
 ///   atomic operations across all threads and processes (no `&[u8]` / `&mut [u8]` aliasing).
+#[cfg(any(test, feature = "producer"))]
 unsafe fn atomic_u64_mut_at<'a>(base: *mut u8, len: usize, offset: usize) -> &'a AtomicU64 {
     debug_assert!(offset.is_multiple_of(8));
     debug_assert!(offset.checked_add(8).is_some_and(|end| end <= len));
@@ -779,6 +796,7 @@ unsafe fn atomic_load_acquire_at(base: *const u8, len: usize, offset: usize) -> 
 /// # Safety
 /// `base` must point to an exclusively initialized writable mapping of `len` bytes, and
 /// `offset + src.len() <= len`.
+#[cfg(any(test, feature = "producer"))]
 unsafe fn write_raw_bytes(base: *mut u8, len: usize, offset: usize, src: &[u8]) {
     debug_assert!(offset.checked_add(src.len()).is_some_and(|end| end <= len));
     // SAFETY: Bounds checked by caller; exclusive write during `ControlRegionWriter::create_new`.
@@ -866,7 +884,7 @@ impl IpcFrameHeader {
                 flags: u64::from(flags),
             });
         }
-        if !is_all_zero(&bytes[40..48]) {
+        if !crate::publication::codec::is_all_zero(&bytes[40..48]) {
             return Err(PublicationError::NonZeroReserved { section: "ipc_header" });
         }
         let request_id = read_u64(bytes, 16)?;
@@ -920,6 +938,7 @@ pub fn write_ipc_frame(
 }
 
 /// Reads an exact IPC frame; returns `Ok(None)` only if idle before the first byte times out.
+#[cfg(any(test, feature = "producer"))]
 fn read_ipc_frame_idle_tolerant(
     stream: &mut UnixStream,
     max_frame_bytes: u64,
@@ -1034,6 +1053,7 @@ pub struct PinAck {
 }
 
 /// Immutable descriptor for a retained generation file held in the publish/pin registry.
+#[cfg(any(test, feature = "producer"))]
 #[derive(Debug, Clone)]
 pub(crate) struct RetainedGeneration {
     pub file_len: u64,
@@ -1043,6 +1063,7 @@ pub(crate) struct RetainedGeneration {
 }
 
 /// Shared state protected by the single publish/pin mutex (§2.1.7).
+#[cfg(any(test, feature = "producer"))]
 pub(crate) struct PublishRegistryState {
     pub source: SourceRecord,
     pub source_digest: [u8; 32],
@@ -1057,10 +1078,13 @@ pub(crate) struct PublishRegistryState {
     pub active_readers: usize,
     pub next_pin_id: u64,
     pub active_pins: HashMap<u64, (u64, u64)>, // pin_id -> (session_id, generation)
+    #[cfg(any(test, feature = "test-util"))]
     pub(crate) session_streams: HashMap<u64, UnixStream>,
+    #[cfg(any(test, feature = "test-util"))]
     pub(crate) closed_sessions: HashSet<u64>,
 }
 
+#[cfg(any(test, feature = "producer"))]
 impl PublishRegistryState {
     pub(crate) fn new(source: SourceRecord, limits: Limits, coverage_epoch: u64) -> Self {
         let source_bytes = encode_source(&source);
@@ -1079,7 +1103,9 @@ impl PublishRegistryState {
             active_readers: 0,
             next_pin_id: 1,
             active_pins: HashMap::new(),
+            #[cfg(any(test, feature = "test-util"))]
             session_streams: HashMap::new(),
+            #[cfg(any(test, feature = "test-util"))]
             closed_sessions: HashSet::new(),
         }
     }
@@ -1129,12 +1155,14 @@ impl PublishRegistryState {
 }
 
 /// Local Unix socket server serving `Hello`, `Pin`, `ReleasePin`, and `Close` for a writer.
+#[cfg(any(test, feature = "producer"))]
 pub(crate) struct PinServer {
     socket_path: PathBuf,
     shutdown: Arc<AtomicBool>,
     accept_thread: Option<JoinHandle<()>>,
 }
 
+#[cfg(any(test, feature = "producer"))]
 impl PinServer {
     pub(crate) fn start(
         socket_path: PathBuf,
@@ -1200,12 +1228,14 @@ impl PinServer {
     }
 }
 
+#[cfg(any(test, feature = "producer"))]
 impl Drop for PinServer {
     fn drop(&mut self) {
         self.stop();
     }
 }
 
+#[cfg(any(test, feature = "producer"))]
 fn handle_pin_connection(
     mut stream: UnixStream,
     session_id: u64,
@@ -1238,7 +1268,8 @@ fn handle_pin_connection(
         Err(_) => return,
     }
 
-    // Enforce reader count limit and register stream handle for targeted session shutdown.
+    // Enforce reader count limit and (under test-util) register stream handle for targeted shutdown.
+    #[cfg(any(test, feature = "test-util"))]
     let cloned_for_registry = stream.try_clone().ok();
     let admitted_reader = match registry.lock() {
         Ok(mut guard) => {
@@ -1246,6 +1277,7 @@ fn handle_pin_connection(
                 false
             } else {
                 guard.active_readers += 1;
+                #[cfg(any(test, feature = "test-util"))]
                 if let Some(cloned) = cloned_for_registry {
                     guard.session_streams.insert(session_id, cloned);
                 }
@@ -1266,6 +1298,7 @@ fn handle_pin_connection(
     let mut session_pins: Vec<u64> = Vec::new();
 
     while !shutdown.load(Ordering::Acquire) {
+        #[cfg(any(test, feature = "test-util"))]
         if let Ok(guard) = registry.lock()
             && guard.closed_sessions.contains(&session_id)
         {
@@ -1573,8 +1606,11 @@ fn handle_pin_connection(
 
     if let Ok(mut guard) = registry.lock() {
         guard.release_session_pins(session_id);
-        guard.session_streams.remove(&session_id);
-        guard.closed_sessions.remove(&session_id);
+        #[cfg(any(test, feature = "test-util"))]
+        {
+            guard.session_streams.remove(&session_id);
+            guard.closed_sessions.remove(&session_id);
+        }
         guard.active_readers = guard.active_readers.saturating_sub(1);
     }
 }

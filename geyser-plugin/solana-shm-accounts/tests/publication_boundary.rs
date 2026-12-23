@@ -1,44 +1,65 @@
 //! V1 conformance and negative boundary tests for `lsb-shm-v2.0` (§2.1.9, §4.2).
 
+#[cfg(feature = "test-util")]
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(feature = "test-util")]
 use std::process::Command;
+#[cfg(feature = "test-util")]
 use std::sync::mpsc;
+#[cfg(feature = "test-util")]
 use std::thread;
+#[cfg(feature = "test-util")]
 use std::time::Duration;
 
 use rstest::rstest;
 use solana_shm_accounts::layout::{SHM_FORMAT_VERSION, SHM_MAGIC, ShmConfig};
+#[cfg(feature = "test-util")]
 use solana_shm_accounts::publication::codec::{
-    CompletionEvidence, PublicationCodec, PublicationEvidence, compute_account_events_digest,
-    compute_canonical_account_digest, compute_delta_digest, compute_header_sha256,
-    compute_key_counts_digest, decode_account_record, decode_bank, decode_header,
-    decode_publication, encode_account_record, encode_bank, encode_header,
+    CompletionFacts, PublicationInputs, VerifiedCompletion, VerifiedPublication,
+    compute_delta_digest,
+};
+use solana_shm_accounts::publication::codec::{
+    PublicationCodec, compute_account_events_digest, compute_canonical_account_digest,
+    compute_header_sha256, compute_key_counts_digest, decode_account_record, decode_bank,
+    decode_header, decode_publication, encode_account_record, encode_bank, encode_header,
     encode_key_counts_payload, encode_publication, validate_header_layout,
 };
-use solana_shm_accounts::publication::control::{
-    ControlRegionReader, PinClient, current_euid, monotonic_now_ns,
-};
-use solana_shm_accounts::publication::error::{Invalidation, PublicationError, SnapshotError};
+use solana_shm_accounts::publication::control::ControlRegionReader;
+#[cfg(feature = "test-util")]
+use solana_shm_accounts::publication::control::{PinClient, current_euid, monotonic_now_ns};
+use solana_shm_accounts::publication::error::PublicationError;
+#[cfg(feature = "test-util")]
+use solana_shm_accounts::publication::error::{Invalidation, SnapshotError};
 use solana_shm_accounts::publication::identity::{
-    AccountRecord, BankRecord, BaselineBatchRecord, CompletionRecord, EMPTY_DATA_SHA256,
-    GenerationHeader, KeyCountRecord, ManifestEntry, OwnedAccountRecord, OwnedBaselineBatch,
-    PathProof, PathProofNode, PublicationRecord, SourceRecord, domain_hash, hash_blockmeta,
-    hash_entries, hash_processed, hash_transactions, raw_sha256, schema_id,
+    AccountRecord, BankRecord, EMPTY_DATA_SHA256, GenerationHeader, KeyCountRecord,
+    OwnedAccountRecord, PublicationRecord, domain_hash, raw_sha256, schema_id,
+};
+#[cfg(feature = "test-util")]
+use solana_shm_accounts::publication::identity::{
+    BaselineBatchRecord, CompletionRecord, ManifestEntry, OwnedBaselineBatch, PathProof,
+    PathProofNode, SourceRecord, hash_blockmeta, hash_entries, hash_processed, hash_transactions,
 };
 use solana_shm_accounts::publication::layout::{
     ACCOUNT_FLAG_BASELINE_PAIR, ACCOUNT_FLAG_LAST_WRITE_PAIR, ACCOUNT_FLAG_RAW_TOMBSTONE,
     ACCOUNT_FLAG_SIGNATURE, ACCOUNT_FLAG_WRITE_VERSION, AccountSourceKind, AccountState,
-    BANK_FLAG_PARENT_ID_PRESENT, CLOCK_SYSVAR_KEY, COMPLETION_CHECKS_FULL,
-    COMPLETION_FLAG_HAS_ACCOUNT_CALLBACKS, COVERAGE_FLAG_FULL_MANIFEST_PRE_DROP, CompletionKind,
-    ControlState, FORMAT_MAJOR, FORMAT_MINOR, GEN_HEADER_LEN, Limits, PAGE_MAGIC, PresencePolicy,
+    BANK_FLAG_PARENT_ID_PRESENT, FORMAT_MAJOR, FORMAT_MINOR, GEN_HEADER_LEN, PAGE_MAGIC,
+};
+#[cfg(feature = "test-util")]
+use solana_shm_accounts::publication::layout::{
+    CLOCK_SYSVAR_KEY, COMPLETION_CHECKS_FULL, COMPLETION_FLAG_HAS_ACCOUNT_CALLBACKS,
+    COVERAGE_FLAG_FULL_MANIFEST_PRE_DROP, CompletionKind, ControlState, Limits, PresencePolicy,
     SOURCE_FLAG_RUNTIME_PROFILE_PRESENT, SYSVAR_OWNER, SourceClass,
 };
+#[cfg(feature = "test-util")]
 use solana_shm_accounts::publication::reader::{
     AcquireHooks, FrozenAccountRef, LsManifest, PublicationClient, PublicationClientConfig,
 };
-use solana_shm_accounts::publication::writer::{PublicationWriter, PublicationWriterConfig};
+#[cfg(feature = "test-util")]
+use solana_shm_accounts::publication::writer::{
+    PreparedGeneration, PublicationWriter, PublicationWriterConfig,
+};
 use solana_shm_accounts::writer::ShmWriter;
 
 fn fixture_dir() -> PathBuf {
@@ -66,6 +87,7 @@ fn recompute_outer_digests(buf: &mut [u8]) {
     buf[192..224].copy_from_slice(&header_sha);
 }
 
+#[cfg(feature = "test-util")]
 fn make_clock_raw(slot: u64) -> Vec<u8> {
     let mut out = Vec::with_capacity(40);
     out.extend_from_slice(&slot.to_le_bytes());
@@ -76,6 +98,7 @@ fn make_clock_raw(slot: u64) -> Vec<u8> {
     out
 }
 
+#[cfg(feature = "test-util")]
 fn make_g8_bank(slot: u64) -> BankRecord {
     let created_seq = slot * 10 + 1;
     let blockmeta_seq = slot * 10 + 3;
@@ -99,6 +122,7 @@ fn make_g8_bank(slot: u64) -> BankRecord {
     }
 }
 
+#[cfg(feature = "test-util")]
 fn make_g8_clock_account(slot: u64) -> OwnedAccountRecord {
     let data = make_clock_raw(slot);
     let seq = slot * 10 + 2;
@@ -127,7 +151,8 @@ fn make_g8_clock_account(slot: u64) -> OwnedAccountRecord {
     }
 }
 
-fn build_g8_bootstrap_evidence() -> PublicationEvidence {
+#[cfg(feature = "test-util")]
+fn build_g8_bootstrap_inputs() -> PublicationInputs {
     let g1_key = [0x01u8; 32];
     let g2_key = [0x04u8; 32];
     let source = SourceRecord {
@@ -415,7 +440,32 @@ fn build_g8_bootstrap_evidence() -> PublicationEvidence {
         },
     ];
 
-    PublicationEvidence {
+    let limits = Limits::hard_limits();
+    let boot_facts = CompletionFacts {
+        kind: CompletionKind::BootstrapRoot,
+        account_fence_seq: 1003,
+        signed_callbacks: 0,
+        null_callbacks: 1,
+        expected_transactions: 0,
+        observed_transactions: 0,
+        expected_entries: 0,
+        observed_entries: 0,
+        first_account_seq: 1002,
+        last_account_seq: 1002,
+        duplicate_account_callbacks: 0,
+        parent_publication_id: [0u8; 32],
+        account_events_digest: events_100,
+        transactions_digest: tx_empty,
+        entries_digest: ent_empty,
+        first_account_mono_ns: 1_002_000,
+        last_account_mono_ns: 1_002_000,
+        seal_mono_ns: 1_004_001,
+    };
+    let verified_comp =
+        VerifiedCompletion::verify(&boot_facts, &bank_100, &manifest, &kc_100, &delta_100, &limits)
+            .expect("verify G8 bootstrap completion");
+
+    PublicationInputs {
         generation: 1,
         source,
         coverage_epoch: 1,
@@ -426,29 +476,9 @@ fn build_g8_bootstrap_evidence() -> PublicationEvidence {
         anchor_slot: 100,
         anchor_bank_id: 100,
         anchor_last_blockhash: [0x64u8; 32],
-        limits: Limits::hard_limits(),
+        limits,
         bank: bank_100,
-        completion: CompletionEvidence {
-            kind: CompletionKind::BootstrapRoot,
-            account_fence_seq: 1003,
-            signed_callbacks: 0,
-            null_callbacks: 1,
-            expected_transactions: 0,
-            observed_transactions: 0,
-            expected_entries: 0,
-            observed_entries: 0,
-            first_account_seq: 1002,
-            last_account_seq: 1002,
-            duplicate_account_callbacks: 0,
-            parent_publication_id: [0u8; 32],
-            account_events_digest: events_100,
-            transactions_digest: tx_empty,
-            entries_digest: ent_empty,
-            delta_digest: delta_100_digest,
-            first_account_mono_ns: 1_002_000,
-            last_account_mono_ns: 1_002_000,
-            seal_mono_ns: 1_004_001,
-        },
+        completion: verified_comp,
         manifest,
         accounts: vec![g1_acc, g2_acc, clock_100],
         key_counts: kc_100,
@@ -497,20 +527,19 @@ fn build_g8_bootstrap_evidence() -> PublicationEvidence {
     }
 }
 
-fn build_g8_descendant_evidence(parent_pub_id: [u8; 32]) -> PublicationEvidence {
-    let mut ev = build_g8_bootstrap_evidence();
+#[cfg(feature = "test-util")]
+fn build_g8_descendant_inputs(parent_pub_id: [u8; 32]) -> PublicationInputs {
+    let mut ev = build_g8_bootstrap_inputs();
     let clock_101 = make_g8_clock_account(101);
     let bank_101 = make_g8_bank(101);
     let g1_key = [0x01u8; 32];
     let g2_key = [0x04u8; 32];
     let events_101 = compute_account_events_digest(&[(1012, 1_012_000, clock_101.clone())])
         .expect("events_101 digest");
-    let delta_101_digest =
-        compute_delta_digest(std::slice::from_ref(&clock_101)).expect("delta_101");
 
     ev.generation = 2;
     ev.bank = bank_101;
-    ev.accounts[2] = clock_101;
+    ev.accounts[2] = clock_101.clone();
     ev.key_counts = vec![
         KeyCountRecord {
             key: g1_key,
@@ -534,7 +563,7 @@ fn build_g8_descendant_evidence(parent_pub_id: [u8; 32]) -> PublicationEvidence 
             selected_write_version: 101,
         },
     ];
-    ev.completion = CompletionEvidence {
+    let facts = CompletionFacts {
         kind: CompletionKind::Descendant,
         account_fence_seq: 1013,
         signed_callbacks: 0,
@@ -550,15 +579,29 @@ fn build_g8_descendant_evidence(parent_pub_id: [u8; 32]) -> PublicationEvidence 
         account_events_digest: events_101,
         transactions_digest: hash_transactions(&[]).expect("empty tx"),
         entries_digest: hash_entries(&[]).expect("empty entries"),
-        delta_digest: delta_101_digest,
         first_account_mono_ns: 1_012_000,
         last_account_mono_ns: 1_012_000,
         seal_mono_ns: 1_014_001,
     };
+    ev.completion = VerifiedCompletion::verify(
+        &facts,
+        &ev.bank,
+        &ev.manifest,
+        &ev.key_counts,
+        std::slice::from_ref(&clock_101),
+        &ev.limits,
+    )
+    .expect("verify G8 descendant completion");
     ev.path_proof = None;
     ev.published_mono_ns = 1_014_002;
     ev.publish_ingress_high_seq = 1014;
     ev
+}
+
+#[cfg(feature = "test-util")]
+fn prepare_inputs(inputs: PublicationInputs) -> PreparedGeneration {
+    let verified = VerifiedPublication::verify(inputs).expect("verify publication inputs");
+    PublicationWriter::verify_and_prepare(verified).expect("prepare verified generation")
 }
 
 #[test]
@@ -940,18 +983,19 @@ fn golden_v2_bootstrap_descendant_interop() {
     );
     assert_eq!(decoded_desc.clock().slot, 101);
 
-    // 2. Independently re-encode from PublicationEvidence and assert byte-for-byte identity.
-    let boot_ev = build_g8_bootstrap_evidence();
-    let (encoded_boot, validated_boot) =
-        PublicationCodec::encode_from_evidence(&boot_ev).expect("encode G8 bootstrap");
-    assert_eq!(encoded_boot, bootstrap_fixture);
-    assert_eq!(validated_boot, decoded_boot);
+    // 2. Under `test-util`, independently re-encode via VerifiedPublication and assert byte-for-byte identity.
+    #[cfg(feature = "test-util")]
+    {
+        let boot_inputs = build_g8_bootstrap_inputs();
+        let boot_prep = prepare_inputs(boot_inputs);
+        assert_eq!(boot_prep.as_bytes(), bootstrap_fixture.as_slice());
+        assert_eq!(boot_prep.validated(), &decoded_boot);
 
-    let desc_ev = build_g8_descendant_evidence(validated_boot.identity().publication_id);
-    let (encoded_desc, validated_desc) =
-        PublicationCodec::encode_from_evidence(&desc_ev).expect("encode G8 descendant");
-    assert_eq!(encoded_desc, descendant_fixture);
-    assert_eq!(validated_desc, decoded_desc);
+        let desc_inputs = build_g8_descendant_inputs(boot_prep.identity().publication_id);
+        let desc_prep = prepare_inputs(desc_inputs);
+        assert_eq!(desc_prep.as_bytes(), descendant_fixture.as_slice());
+        assert_eq!(desc_prep.validated(), &decoded_desc);
+    }
 }
 
 #[test]
@@ -1215,15 +1259,13 @@ fn duplicate_or_missing_manifest_key_is_rejected(#[case] case_id: usize) {
             assert!(matches!(err, PublicationError::DuplicateKey { .. }));
         }
         1 => {
-            // Missing one account relative to manifest in evidence preparation.
-            let mut ev = build_g8_bootstrap_evidence();
-            ev.accounts.pop();
-            let err = PublicationCodec::encode_from_evidence(&ev)
-                .expect_err("account map shorter than manifest must fail");
-            assert!(matches!(
-                err,
-                PublicationError::InvalidLength { section: "accounts", expected: 3, actual: 2 }
-            ));
+            // Coverage key_count (offset 768 + 192) declares 2 while header/manifest has 3 (missing key).
+            let mut buf = read_fixture("G8-bootstrap.bin");
+            buf[768 + 192..768 + 196].copy_from_slice(&2u32.to_le_bytes());
+            recompute_outer_digests(&mut buf);
+            let err =
+                PublicationCodec::decode(&buf).expect_err("coverage key_count mismatch must fail");
+            assert!(matches!(err, PublicationError::InvalidCoverageRecord { .. }));
         }
         2 => {
             // Account[1].key does not match Manifest[1].key.
@@ -1246,32 +1288,19 @@ fn duplicate_or_missing_manifest_key_is_rejected(#[case] case_id: usize) {
 fn unproven_absence_and_missing_clock_are_rejected(#[case] case_id: usize) {
     match case_id {
         0 => {
-            // Account[0] is MustPresent in manifest; mark it Absent via RPC.
-            let mut ev = build_g8_bootstrap_evidence();
-            ev.accounts[0] = OwnedAccountRecord {
-                record: AccountRecord {
-                    key: [0x01u8; 32],
-                    owner: [0u8; 32],
-                    lamports: 0,
-                    rent_epoch: 0,
-                    data_offset: 0,
-                    data_len: 0,
-                    last_write_slot: 0,
-                    last_write_bank_id: 0,
-                    write_version: 0,
-                    baseline_observed_slot: 98,
-                    baseline_observed_bank_id: 98,
-                    covered_observed_seq: 0,
-                    signature: [0u8; 64],
-                    data_sha256: EMPTY_DATA_SHA256,
-                    state: AccountState::Absent,
-                    source_kind: AccountSourceKind::FinalizedRpc,
-                    executable: false,
-                    flags: ACCOUNT_FLAG_BASELINE_PAIR,
-                },
-                data: Vec::new(),
-            };
-            let err = PublicationCodec::encode_from_evidence(&ev)
+            // Account[0] (offset 2112) is MustPresent in manifest; mark it Absent via FinalizedRpc.
+            let mut buf = read_fixture("G8-bootstrap.bin");
+            let off = 2112;
+            buf[off + 32..off + 208].fill(0); // owner, lamports, rent, offset/len, last-write, sig
+            buf[off + 120..off + 128].copy_from_slice(&98u64.to_le_bytes());
+            buf[off + 128..off + 136].copy_from_slice(&98u64.to_le_bytes());
+            buf[off + 208..off + 240].copy_from_slice(&EMPTY_DATA_SHA256);
+            buf[off + 240] = AccountState::Absent.as_u8();
+            buf[off + 241] = AccountSourceKind::FinalizedRpc.as_u8();
+            buf[off + 242] = 0; // executable = false
+            buf[off + 243] = ACCOUNT_FLAG_BASELINE_PAIR;
+            recompute_outer_digests(&mut buf);
+            let err = PublicationCodec::decode(&buf)
                 .expect_err("MustPresent account marked Absent must fail");
             assert!(matches!(err, PublicationError::UnprovenAbsence { .. }));
         }
@@ -1300,23 +1329,47 @@ fn unproven_absence_and_missing_clock_are_rejected(#[case] case_id: usize) {
             assert!(matches!(err, PublicationError::UnprovenAbsence { .. }));
         }
         3 => {
-            // Replace Clock key with a non-Clock key in evidence.
-            let mut ev = build_g8_bootstrap_evidence();
+            // Replace Clock key (index 2 in Manifest64 at 1920 + 2*64 and Account256 at 2112 + 2*256)
+            // with a non-Clock key and update coverage.manifest_digest so decode reaches Clock presence check.
+            let mut buf = read_fixture("G8-bootstrap.bin");
             let non_clock = [0x99u8; 32];
-            ev.manifest[2].key = non_clock;
-            ev.accounts[2].record.key = non_clock;
-            ev.key_counts[2].key = non_clock;
-            let err = PublicationCodec::encode_from_evidence(&ev)
+            buf[1920 + 2 * 64..1920 + 2 * 64 + 32].copy_from_slice(&non_clock);
+            buf[2112 + 2 * 256..2112 + 2 * 256 + 32].copy_from_slice(&non_clock);
+            let mut man_payload = Vec::with_capacity(8 + 3 * 64);
+            man_payload.extend_from_slice(&3u64.to_le_bytes());
+            man_payload.extend_from_slice(&buf[1920..1920 + 3 * 64]);
+            let new_man_digest = domain_hash("manifest", &man_payload);
+            buf[768 + 32..768 + 64].copy_from_slice(&new_man_digest);
+            // Update ack_digest so decode passes coverage checks and reaches missing Clock check.
+            let mut cov_ack = buf[768..768 + 256].to_vec();
+            cov_ack[64..96].fill(0);
+            cov_ack[128..160].fill(0);
+            cov_ack[196..200].fill(0);
+            cov_ack[208..256].fill(0);
+            let mut ack_input = Vec::with_capacity(256 + 128 + 256);
+            ack_input.extend_from_slice(&buf[512..768]);
+            ack_input.extend_from_slice(&buf[1792..1920]);
+            ack_input.extend_from_slice(&cov_ack);
+            let new_ack = domain_hash("ack", &ack_input);
+            buf[768 + 64..768 + 96].copy_from_slice(&new_ack);
+            recompute_outer_digests(&mut buf);
+            let err = PublicationCodec::decode(&buf)
                 .expect_err("publication without Clock sysvar must fail");
             assert!(matches!(err, PublicationError::MissingOrInvalidClock { .. }));
         }
         4 => {
-            // Clock data encodes slot 99 while bank.slot is 100.
-            let mut ev = build_g8_bootstrap_evidence();
-            let wrong_clock_data = make_clock_raw(99);
-            ev.accounts[2].data = wrong_clock_data;
-            let err = PublicationCodec::encode_from_evidence(&ev)
-                .expect_err("Clock.slot != Bank.slot must fail");
+            // Mutate Clock data (Account[2] blob slice) slot from 100 to 99 and update its data_sha256.
+            let mut buf = read_fixture("G8-bootstrap.bin");
+            let acc2_off = 2112 + 2 * 256;
+            let data_off = u64::from_le_bytes(
+                buf[acc2_off + 80..acc2_off + 88].try_into().expect("clock data_offset"),
+            ) as usize;
+            buf[data_off..data_off + 8].copy_from_slice(&99u64.to_le_bytes());
+            let new_clock_sha = raw_sha256(&buf[data_off..data_off + 40]);
+            buf[acc2_off + 208..acc2_off + 240].copy_from_slice(&new_clock_sha);
+            recompute_outer_digests(&mut buf);
+            let err =
+                PublicationCodec::decode(&buf).expect_err("Clock.slot != Bank.slot must fail");
             assert!(matches!(err, PublicationError::MissingOrInvalidClock { .. }));
         }
         _ => unreachable!("unexpected case id"),
@@ -1356,12 +1409,13 @@ fn make_test_sandbox(tag: &str) -> TestSandbox {
     TestSandbox { dir }
 }
 
+#[cfg(feature = "test-util")]
 fn build_descendant_step(
-    base_bootstrap: &PublicationEvidence,
+    base_bootstrap: &PublicationInputs,
     generation: u64,
     slot: u64,
     parent_pub_id: [u8; 32],
-) -> PublicationEvidence {
+) -> PublicationInputs {
     let mut ev = base_bootstrap.clone();
     let clock_acc = make_g8_clock_account(slot);
     let bank = make_g8_bank(slot);
@@ -1370,12 +1424,10 @@ fn build_descendant_step(
     let clk_seq = slot * 10 + 2;
     let events = compute_account_events_digest(&[(clk_seq, clk_seq * 1000, clock_acc.clone())])
         .expect("events digest");
-    let delta_digest =
-        compute_delta_digest(std::slice::from_ref(&clock_acc)).expect("delta digest");
 
     ev.generation = generation;
     ev.bank = bank;
-    ev.accounts[2] = clock_acc;
+    ev.accounts[2] = clock_acc.clone();
     ev.key_counts = vec![
         KeyCountRecord {
             key: g1_key,
@@ -1399,7 +1451,7 @@ fn build_descendant_step(
             selected_write_version: slot,
         },
     ];
-    ev.completion = CompletionEvidence {
+    let facts = CompletionFacts {
         kind: CompletionKind::Descendant,
         account_fence_seq: slot * 10 + 3,
         signed_callbacks: 0,
@@ -1415,18 +1467,27 @@ fn build_descendant_step(
         account_events_digest: events,
         transactions_digest: hash_transactions(&[]).expect("empty tx"),
         entries_digest: hash_entries(&[]).expect("empty entries"),
-        delta_digest,
         first_account_mono_ns: clk_seq * 1000,
         last_account_mono_ns: clk_seq * 1000,
         seal_mono_ns: (slot * 10 + 4) * 1000 + 1,
     };
+    ev.completion = VerifiedCompletion::verify(
+        &facts,
+        &ev.bank,
+        &ev.manifest,
+        &ev.key_counts,
+        std::slice::from_ref(&clock_acc),
+        &ev.limits,
+    )
+    .expect("verify descendant completion");
     ev.path_proof = None;
     ev.published_mono_ns = (slot * 10 + 4) * 1000 + 2;
     ev.publish_ingress_high_seq = slot * 10 + 4;
     ev
 }
 
-fn sync_watermarks_for_evidence(writer: &PublicationWriter, ev: &PublicationEvidence) {
+#[cfg(feature = "test-util")]
+fn sync_watermarks_for_inputs(writer: &PublicationWriter, ev: &PublicationInputs) {
     for acc in &ev.accounts {
         writer
             .update_watermark(&acc.record.key, acc.record.covered_observed_seq, ev.bank.slot)
@@ -1435,6 +1496,7 @@ fn sync_watermarks_for_evidence(writer: &PublicationWriter, ev: &PublicationEvid
     writer.update_heartbeat(monotonic_now_ns().expect("monotonic clock"));
 }
 
+#[cfg(feature = "test-util")]
 fn wait_for_file(path: &Path, timeout: Duration) {
     let start = std::time::Instant::now();
     while !path.exists() {
@@ -1443,10 +1505,12 @@ fn wait_for_file(path: &Path, timeout: Duration) {
     }
 }
 
+#[cfg(feature = "test-util")]
 fn touch_file(path: &Path) {
     fs::write(path, b"ok").expect("write sync marker");
 }
 
+#[cfg(feature = "test-util")]
 #[test]
 fn release_acquire_never_returns_mixed_pages() {
     // Child process mode for true two-process G10 synchronization across the four boundaries:
@@ -1459,7 +1523,7 @@ fn release_acquire_never_returns_mixed_pages() {
         let socket_path = PathBuf::from(env::var("LSB_G10_SOCKET_PATH").expect("socket path env"));
         let gen1_pub_id_hex = env::var("LSB_G10_GEN1_PUB_ID").expect("gen1 pub id env");
 
-        let boot_ev = build_g8_bootstrap_evidence();
+        let boot_ev = build_g8_bootstrap_inputs();
         let manifest = LsManifest::new(boot_ev.manifest.clone(), &boot_ev.limits)
             .expect("child build manifest");
         let client_cfg = PublicationClientConfig::with_defaults(
@@ -1543,7 +1607,7 @@ fn release_acquire_never_returns_mixed_pages() {
     let sync_dir = sandbox.path().join("s");
     fs::create_dir_all(&sync_dir).expect("create sync dir");
 
-    let boot_ev = build_g8_bootstrap_evidence();
+    let boot_ev = build_g8_bootstrap_inputs();
     let writer = PublicationWriter::create(PublicationWriterConfig {
         data_root,
         socket_path: socket_path.clone(),
@@ -1556,8 +1620,8 @@ fn release_acquire_never_returns_mixed_pages() {
     })
     .expect("create PublicationWriter");
 
-    sync_watermarks_for_evidence(&writer, &boot_ev);
-    let prep1 = PublicationWriter::verify_and_prepare(&boot_ev).expect("prepare gen 1");
+    sync_watermarks_for_inputs(&writer, &boot_ev);
+    let prep1 = prepare_inputs(boot_ev);
     let id1 = writer.publish(prep1).expect("publish gen 1");
 
     let exe = env::current_exe().expect("current test executable");
@@ -1580,8 +1644,8 @@ fn release_acquire_never_returns_mixed_pages() {
     // Step 2: child pinned gen 1. Publish gen 2 while gen 1 is pinned.
     wait_for_file(&sync_dir.join("step2_pinned"), Duration::from_secs(10));
     assert_eq!(writer.pin_count_for(1).expect("pin count"), 1);
-    let desc_ev = build_g8_descendant_evidence(id1.publication_id);
-    let prep2 = PublicationWriter::verify_and_prepare(&desc_ev).expect("prepare gen 2");
+    let desc_ev = build_g8_descendant_inputs(id1.publication_id);
+    let prep2 = prepare_inputs(desc_ev.clone());
     let _id2 = writer.publish(prep2).expect("publish gen 2 while gen 1 pinned");
     assert_eq!(writer.control_snapshot().latest_generation, 2);
     writer.update_heartbeat(monotonic_now_ns().expect("heartbeat"));
@@ -1600,20 +1664,21 @@ fn release_acquire_never_returns_mixed_pages() {
 
     // Wait for child to finish gen 1, then advance watermarks for gen 2.
     wait_for_file(&sync_dir.join("child_gen1_done"), Duration::from_secs(10));
-    sync_watermarks_for_evidence(&writer, &desc_ev);
+    sync_watermarks_for_inputs(&writer, &desc_ev);
     touch_file(&sync_dir.join("parent_gen2_watermarks_ready"));
 
     let status = child.wait().expect("wait for G10 child process");
     assert!(status.success(), "G10 child reader process exited with {status}");
 }
 
+#[cfg(feature = "test-util")]
 #[test]
 fn pin_before_copy_prevents_generation_reuse() {
     let sandbox = make_test_sandbox("pin_keep");
     let data_root = sandbox.path().join("d");
     let socket_path = sandbox.path().join("c.sock");
 
-    let mut boot_ev = build_g8_bootstrap_evidence();
+    let mut boot_ev = build_g8_bootstrap_inputs();
     boot_ev.limits.retained_publications = 3;
 
     let writer = PublicationWriter::create(PublicationWriterConfig {
@@ -1627,9 +1692,9 @@ fn pin_before_copy_prevents_generation_reuse() {
         initial_heartbeat_mono_ns: monotonic_now_ns().expect("monotonic clock"),
     })
     .expect("create writer");
-    sync_watermarks_for_evidence(&writer, &boot_ev);
+    sync_watermarks_for_inputs(&writer, &boot_ev);
 
-    let prep1 = PublicationWriter::verify_and_prepare(&boot_ev).expect("prepare gen 1");
+    let prep1 = prepare_inputs(boot_ev.clone());
     let id1 = writer.publish(prep1).expect("publish gen 1");
     let gen1_path = writer.generation_path(1);
     let gen1_sha_before = raw_sha256(&fs::read(&gen1_path).expect("read gen 1 file"));
@@ -1664,13 +1729,9 @@ fn pin_before_copy_prevents_generation_reuse() {
 
     // Advance head to gen 2 and gen 3 while gen 1 is pinned.
     let ev2 = build_descendant_step(&boot_ev, 2, 101, id1.publication_id);
-    let id2 = writer
-        .publish(PublicationWriter::verify_and_prepare(&ev2).expect("prep 2"))
-        .expect("publish 2");
+    let id2 = writer.publish(prepare_inputs(ev2)).expect("publish 2");
     let ev3 = build_descendant_step(&boot_ev, 3, 102, id2.publication_id);
-    let id3 = writer
-        .publish(PublicationWriter::verify_and_prepare(&ev3).expect("prep 3"))
-        .expect("publish 3");
+    let id3 = writer.publish(prepare_inputs(ev3)).expect("publish 3");
     assert_eq!(writer.control_snapshot().latest_generation, 3);
 
     // Gen 1 file must still exist untouched and byte-identical.
@@ -1688,13 +1749,12 @@ fn pin_before_copy_prevents_generation_reuse() {
 
     // After pin is released, publishing gen 4 reclaims unpinned old generations without reusing gen 1 path.
     let ev4 = build_descendant_step(&boot_ev, 4, 103, id3.publication_id);
-    let id4 = writer
-        .publish(PublicationWriter::verify_and_prepare(&ev4).expect("prep 4"))
-        .expect("publish 4 after pin release");
+    let id4 = writer.publish(prepare_inputs(ev4)).expect("publish 4 after pin release");
     assert_eq!(id4.generation, 4);
     assert!(writer.generation_path(4).exists());
 }
 
+#[cfg(feature = "test-util")]
 #[rstest]
 #[case::socket_disconnect(0)]
 #[case::writer_death(1)]
@@ -1703,7 +1763,7 @@ fn disconnect_and_writer_death_revoke_execution(#[case] case_id: usize) {
     let data_root = sandbox.path().join("d");
     let socket_path = sandbox.path().join("c.sock");
 
-    let boot_ev = build_g8_bootstrap_evidence();
+    let boot_ev = build_g8_bootstrap_inputs();
     let writer = PublicationWriter::create(PublicationWriterConfig {
         data_root,
         socket_path: socket_path.clone(),
@@ -1715,19 +1775,21 @@ fn disconnect_and_writer_death_revoke_execution(#[case] case_id: usize) {
         initial_heartbeat_mono_ns: monotonic_now_ns().expect("monotonic clock"),
     })
     .expect("create writer");
-    sync_watermarks_for_evidence(&writer, &boot_ev);
-
-    let prep1 = PublicationWriter::verify_and_prepare(&boot_ev).expect("prepare gen 1");
-    let id1 = writer.publish(prep1).expect("publish gen 1");
+    sync_watermarks_for_inputs(&writer, &boot_ev);
 
     let manifest =
         LsManifest::new(boot_ev.manifest.clone(), &boot_ev.limits).expect("build manifest");
+    let source = boot_ev.source;
+    let epoch = boot_ev.coverage_epoch;
+    let prep1 = prepare_inputs(boot_ev);
+    let id1 = writer.publish(prep1).expect("publish gen 1");
+
     let client = PublicationClient::connect(PublicationClientConfig::with_defaults(
         writer.coverage_dir().to_path_buf(),
         socket_path,
-        boot_ev.source.source_uuid,
-        boot_ev.source.os_boot_id,
-        boot_ev.coverage_epoch,
+        source.source_uuid,
+        source.os_boot_id,
+        epoch,
     ))
     .expect("connect reader");
 
@@ -1792,6 +1854,7 @@ fn disconnect_and_writer_death_revoke_execution(#[case] case_id: usize) {
     }
 }
 
+#[cfg(feature = "test-util")]
 #[rstest]
 #[case::retained_publications_exhausted(0)]
 #[case::pins_per_reader_exhausted(1)]
@@ -1800,7 +1863,7 @@ fn full_retention_fails_closed_without_overwrite(#[case] case_id: usize) {
     let data_root = sandbox.path().join("d");
     let socket_path = sandbox.path().join("c.sock");
 
-    let mut boot_ev = build_g8_bootstrap_evidence();
+    let mut boot_ev = build_g8_bootstrap_inputs();
     boot_ev.limits.retained_publications = 2;
     boot_ev.limits.pins_per_reader = 1;
 
@@ -1815,15 +1878,11 @@ fn full_retention_fails_closed_without_overwrite(#[case] case_id: usize) {
         initial_heartbeat_mono_ns: monotonic_now_ns().expect("monotonic clock"),
     })
     .expect("create writer");
-    sync_watermarks_for_evidence(&writer, &boot_ev);
+    sync_watermarks_for_inputs(&writer, &boot_ev);
 
-    let id1 = writer
-        .publish(PublicationWriter::verify_and_prepare(&boot_ev).expect("prep 1"))
-        .expect("publish 1");
+    let id1 = writer.publish(prepare_inputs(boot_ev.clone())).expect("publish 1");
     let ev2 = build_descendant_step(&boot_ev, 2, 101, id1.publication_id);
-    let id2 = writer
-        .publish(PublicationWriter::verify_and_prepare(&ev2).expect("prep 2"))
-        .expect("publish 2");
+    let id2 = writer.publish(prepare_inputs(ev2)).expect("publish 2");
 
     let gen1_path = writer.generation_path(1);
     let gen2_path = writer.generation_path(2);
@@ -1839,7 +1898,7 @@ fn full_retention_fails_closed_without_overwrite(#[case] case_id: usize) {
         0 => {
             // Gen 1 is pinned and Gen 2 is latest, so neither can be reclaimed; retained_publications=2 is full.
             let ev3 = build_descendant_step(&boot_ev, 3, 102, id2.publication_id);
-            let prep3 = PublicationWriter::verify_and_prepare(&ev3).expect("prep 3");
+            let prep3 = prepare_inputs(ev3);
             let err = writer
                 .publish(prep3)
                 .expect_err("publishing beyond retained_publications must fail closed");
@@ -1929,4 +1988,25 @@ fn path_proof_huge_node_count_with_valid_outer_digest_is_rejected() {
             reason: "path proof node_count exceeds physical capacity of remaining bytes"
         }
     ));
+}
+
+#[test]
+fn p1_14_default_public_api_rejects_forged_completion_checks() {
+    // Under default features, external callers only have read-only decode; any page whose
+    // completion checks bitmask is not COMPLETION_CHECKS_FULL (0x1ff) is rejected even when
+    // outer digests are recomputed. Compile-time unreachability of struct-literal construction
+    // and producer/test-util constructors is verified by the `compile_fail` doctests in
+    // `solana_shm_accounts::publication`.
+    let mut buf = read_fixture("G8-bootstrap.bin");
+    // Clear bit 0 of Completion512.checks (offset 1280 + 4).
+    buf[1284..1288].copy_from_slice(&0x1feu32.to_le_bytes());
+    let new_comp_digest = domain_hash("completion", &buf[1280..1280 + 512]);
+    buf[256 + 104..256 + 136].copy_from_slice(&new_comp_digest);
+    let new_pub_id = domain_hash("publication", &buf[256..256 + 224]);
+    buf[256 + 224..256 + 256].copy_from_slice(&new_pub_id);
+    recompute_outer_digests(&mut buf);
+
+    let err = PublicationCodec::decode(&buf)
+        .expect_err("completion with checks != 0x1ff must be rejected");
+    assert!(matches!(err, PublicationError::InvalidCompletionRecord { .. }));
 }
