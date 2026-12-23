@@ -1,10 +1,15 @@
 //! V1 conformance and negative boundary tests for `lsb-shm-v2.0` (§2.1.9, §4.2).
 
+use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
 
 use rstest::rstest;
-use solana_shm_accounts::layout::{SHM_FORMAT_VERSION, SHM_MAGIC};
+use solana_shm_accounts::layout::{SHM_FORMAT_VERSION, SHM_MAGIC, ShmConfig};
 use solana_shm_accounts::publication::codec::{
     CompletionEvidence, PublicationCodec, PublicationEvidence, compute_account_events_digest,
     compute_canonical_account_digest, compute_delta_digest, compute_header_sha256,
@@ -12,7 +17,10 @@ use solana_shm_accounts::publication::codec::{
     decode_publication, encode_account_record, encode_bank, encode_header,
     encode_key_counts_payload, encode_publication, validate_header_layout,
 };
-use solana_shm_accounts::publication::error::PublicationError;
+use solana_shm_accounts::publication::control::{
+    ControlRegionReader, PinClient, current_euid, monotonic_now_ns,
+};
+use solana_shm_accounts::publication::error::{Invalidation, PublicationError, SnapshotError};
 use solana_shm_accounts::publication::identity::{
     AccountRecord, BankRecord, BaselineBatchRecord, CompletionRecord, EMPTY_DATA_SHA256,
     GenerationHeader, KeyCountRecord, ManifestEntry, OwnedAccountRecord, OwnedBaselineBatch,
@@ -24,9 +32,14 @@ use solana_shm_accounts::publication::layout::{
     ACCOUNT_FLAG_SIGNATURE, ACCOUNT_FLAG_WRITE_VERSION, AccountSourceKind, AccountState,
     BANK_FLAG_PARENT_ID_PRESENT, CLOCK_SYSVAR_KEY, COMPLETION_CHECKS_FULL,
     COMPLETION_FLAG_HAS_ACCOUNT_CALLBACKS, COVERAGE_FLAG_FULL_MANIFEST_PRE_DROP, CompletionKind,
-    FORMAT_MAJOR, FORMAT_MINOR, GEN_HEADER_LEN, Limits, PAGE_MAGIC, PresencePolicy,
+    ControlState, FORMAT_MAJOR, FORMAT_MINOR, GEN_HEADER_LEN, Limits, PAGE_MAGIC, PresencePolicy,
     SOURCE_FLAG_RUNTIME_PROFILE_PRESENT, SYSVAR_OWNER, SourceClass,
 };
+use solana_shm_accounts::publication::reader::{
+    AcquireHooks, FrozenAccountRef, LsManifest, PublicationClient, PublicationClientConfig,
+};
+use solana_shm_accounts::publication::writer::{PublicationWriter, PublicationWriterConfig};
+use solana_shm_accounts::writer::ShmWriter;
 
 fn fixture_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/publication_v2")
@@ -954,6 +967,25 @@ fn v1_file_is_rejected_by_publication_reader() {
         PublicationError::UnsupportedFormat { magic, .. }
             if magic == SHM_MAGIC.to_le_bytes()
     ));
+
+    // Also create a real v1 SHM file on disk and verify ControlRegionReader rejects it.
+    let sandbox = make_test_sandbox("v1_reject");
+    let v1_path = sandbox.path().join("legacy_v1.shm");
+    let v1_cfg = ShmConfig {
+        shm_path: v1_path.to_string_lossy().into_owned(),
+        accounts: vec![[0x11u8; 32]],
+        capacities: vec![64],
+    };
+    let v1_writer = ShmWriter::create(&v1_cfg).expect("create real v1 shm file");
+    v1_writer.set_ready();
+
+    let ctrl_err = ControlRegionReader::open(&v1_path)
+        .expect_err("ControlRegionReader must reject real v1 SHM file");
+    assert!(matches!(
+        ctrl_err,
+        PublicationError::UnsupportedFormat { magic, .. }
+            if magic == SHM_MAGIC.to_le_bytes()
+    ));
 }
 
 #[rstest]
@@ -1289,4 +1321,562 @@ fn unproven_absence_and_missing_clock_are_rejected(#[case] case_id: usize) {
         }
         _ => unreachable!("unexpected case id"),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Runtime, pin, concurrency, disconnect, and fail-closed retention tests (V1)
+// ---------------------------------------------------------------------------
+
+struct TestSandbox {
+    dir: PathBuf,
+}
+
+impl TestSandbox {
+    fn path(&self) -> &Path {
+        &self.dir
+    }
+}
+
+impl Drop for TestSandbox {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Allocates a short relative sandbox directory under `target/test-data/p/` (never `/tmp`),
+/// keeping Unix domain socket paths well below macOS's 104-byte `SUN_LEN` cap.
+fn make_test_sandbox(tag: &str) -> TestSandbox {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let short_tag: String = tag.chars().take(8).collect();
+    let dir = PathBuf::from("target/test-data/p").join(format!("{short_tag}_{pid}_{seq}"));
+    fs::create_dir_all(&dir).expect("create test sandbox under target/test-data/p");
+    TestSandbox { dir }
+}
+
+fn build_descendant_step(
+    base_bootstrap: &PublicationEvidence,
+    generation: u64,
+    slot: u64,
+    parent_pub_id: [u8; 32],
+) -> PublicationEvidence {
+    let mut ev = base_bootstrap.clone();
+    let clock_acc = make_g8_clock_account(slot);
+    let bank = make_g8_bank(slot);
+    let g1_key = [0x01u8; 32];
+    let g2_key = [0x04u8; 32];
+    let clk_seq = slot * 10 + 2;
+    let events = compute_account_events_digest(&[(clk_seq, clk_seq * 1000, clock_acc.clone())])
+        .expect("events digest");
+    let delta_digest =
+        compute_delta_digest(std::slice::from_ref(&clock_acc)).expect("delta digest");
+
+    ev.generation = generation;
+    ev.bank = bank;
+    ev.accounts[2] = clock_acc;
+    ev.key_counts = vec![
+        KeyCountRecord {
+            key: g1_key,
+            admitted: 0,
+            retained: 0,
+            last_ingress_seq: 0,
+            selected_write_version: 0,
+        },
+        KeyCountRecord {
+            key: g2_key,
+            admitted: 0,
+            retained: 0,
+            last_ingress_seq: 0,
+            selected_write_version: 0,
+        },
+        KeyCountRecord {
+            key: CLOCK_SYSVAR_KEY,
+            admitted: 1,
+            retained: 1,
+            last_ingress_seq: clk_seq,
+            selected_write_version: slot,
+        },
+    ];
+    ev.completion = CompletionEvidence {
+        kind: CompletionKind::Descendant,
+        account_fence_seq: slot * 10 + 3,
+        signed_callbacks: 0,
+        null_callbacks: 1,
+        expected_transactions: 0,
+        observed_transactions: 0,
+        expected_entries: 0,
+        observed_entries: 0,
+        first_account_seq: clk_seq,
+        last_account_seq: clk_seq,
+        duplicate_account_callbacks: 0,
+        parent_publication_id: parent_pub_id,
+        account_events_digest: events,
+        transactions_digest: hash_transactions(&[]).expect("empty tx"),
+        entries_digest: hash_entries(&[]).expect("empty entries"),
+        delta_digest,
+        first_account_mono_ns: clk_seq * 1000,
+        last_account_mono_ns: clk_seq * 1000,
+        seal_mono_ns: (slot * 10 + 4) * 1000 + 1,
+    };
+    ev.path_proof = None;
+    ev.published_mono_ns = (slot * 10 + 4) * 1000 + 2;
+    ev.publish_ingress_high_seq = slot * 10 + 4;
+    ev
+}
+
+fn sync_watermarks_for_evidence(writer: &PublicationWriter, ev: &PublicationEvidence) {
+    for acc in &ev.accounts {
+        writer
+            .update_watermark(&acc.record.key, acc.record.covered_observed_seq, ev.bank.slot)
+            .expect("update watermark");
+    }
+    writer.update_heartbeat(monotonic_now_ns().expect("monotonic clock"));
+}
+
+fn wait_for_file(path: &Path, timeout: Duration) {
+    let start = std::time::Instant::now();
+    while !path.exists() {
+        assert!(start.elapsed() < timeout, "timed out waiting for sync file {}", path.display());
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn touch_file(path: &Path) {
+    fs::write(path, b"ok").expect("write sync marker");
+}
+
+#[test]
+fn release_acquire_never_returns_mixed_pages() {
+    // Child process mode for true two-process G10 synchronization across the four boundaries:
+    // head publish -> pin confirm -> copy -> release.
+    if let Ok(role) = env::var("LSB_G10_CHILD_ROLE") {
+        assert_eq!(role, "reader");
+        let sync_dir = PathBuf::from(env::var("LSB_G10_SYNC_DIR").expect("sync dir env"));
+        let coverage_dir =
+            PathBuf::from(env::var("LSB_G10_COVERAGE_DIR").expect("coverage dir env"));
+        let socket_path = PathBuf::from(env::var("LSB_G10_SOCKET_PATH").expect("socket path env"));
+        let gen1_pub_id_hex = env::var("LSB_G10_GEN1_PUB_ID").expect("gen1 pub id env");
+
+        let boot_ev = build_g8_bootstrap_evidence();
+        let manifest = LsManifest::new(boot_ev.manifest.clone(), &boot_ev.limits)
+            .expect("child build manifest");
+        let client_cfg = PublicationClientConfig::with_defaults(
+            coverage_dir,
+            socket_path,
+            boot_ev.source.source_uuid,
+            boot_ev.source.os_boot_id,
+            boot_ev.coverage_epoch,
+        );
+        let client = PublicationClient::connect(client_cfg).expect("child connect client");
+
+        // Boundary hooks coordinate with parent process at head, pin, copy, and release.
+        let s1 = sync_dir.clone();
+        let s2 = sync_dir.clone();
+        let s3 = sync_dir.clone();
+        let s4 = sync_dir.clone();
+        let mut after_head = move |gen_id: u64| {
+            assert_eq!(gen_id, 1);
+            touch_file(&s1.join("step1_head_acquired"));
+            wait_for_file(&s1.join("step1_proceed"), Duration::from_secs(10));
+        };
+        let mut after_pin = move |gen_id: u64, _pin_id: u64| {
+            assert_eq!(gen_id, 1);
+            touch_file(&s2.join("step2_pinned"));
+            // Parent publishes generation 2 while child holds pin on generation 1.
+            wait_for_file(&s2.join("step2_proceed"), Duration::from_secs(10));
+        };
+        let mut after_copy = move |gen_id: u64| {
+            assert_eq!(gen_id, 1);
+            touch_file(&s3.join("step3_copied"));
+            wait_for_file(&s3.join("step3_proceed"), Duration::from_secs(10));
+        };
+        let mut before_release = move |gen_id: u64, _pin_id: u64| {
+            assert_eq!(gen_id, 1);
+            touch_file(&s4.join("step4_before_release"));
+            wait_for_file(&s4.join("step4_proceed"), Duration::from_secs(10));
+        };
+
+        let mut hooks = AcquireHooks {
+            after_acquire_head: Some(&mut after_head),
+            after_pin: Some(&mut after_pin),
+            after_copy: Some(&mut after_copy),
+            before_release_pin: Some(&mut before_release),
+        };
+
+        let snap1 = client
+            .acquire_latest_with_hooks(&manifest, &mut hooks)
+            .expect("child acquire gen 1 while gen 2 publishes concurrently");
+        // Verify snapshot 1 is 100% consistent generation 1 (never mixed with generation 2).
+        assert_eq!(snap1.identity().generation, 1);
+        assert_eq!(snap1.bank().slot, 100);
+        assert_eq!(snap1.clock().slot, 100);
+        assert_eq!(hex_encode(&snap1.identity().publication_id), gen1_pub_id_hex);
+        assert!(matches!(
+            snap1.account(&[0x01u8; 32]).expect("g1 account"),
+            FrozenAccountRef::Present(a) if a.lamports == 42 && a.data == [0x00, 0x01, 0xfe]
+        ));
+        assert!(matches!(
+            snap1.account(&[0x04u8; 32]).expect("g2 account"),
+            FrozenAccountRef::Absent(ev) if !ev.is_raw_tombstone
+        ));
+        assert!(matches!(snap1.account(&[0xffu8; 32]), Err(SnapshotError::OutsideManifest { .. })));
+        drop(snap1);
+
+        // Now wait for parent to advance watermarks for gen 2 and acquire gen 2 cleanly.
+        touch_file(&sync_dir.join("child_gen1_done"));
+        wait_for_file(&sync_dir.join("parent_gen2_watermarks_ready"), Duration::from_secs(10));
+
+        let snap2 = client.acquire_latest(&manifest).expect("child acquire gen 2");
+        assert_eq!(snap2.identity().generation, 2);
+        assert_eq!(snap2.bank().slot, 101);
+        assert_eq!(snap2.clock().slot, 101);
+        assert_eq!(hex_encode(&snap2.completion().parent_publication_id), gen1_pub_id_hex);
+        return;
+    }
+
+    // Parent process (writer).
+    let sandbox = make_test_sandbox("g10");
+    let data_root = sandbox.path().join("d");
+    let socket_path = sandbox.path().join("c.sock");
+    let sync_dir = sandbox.path().join("s");
+    fs::create_dir_all(&sync_dir).expect("create sync dir");
+
+    let boot_ev = build_g8_bootstrap_evidence();
+    let writer = PublicationWriter::create(PublicationWriterConfig {
+        data_root,
+        socket_path: socket_path.clone(),
+        source: boot_ev.source,
+        limits: boot_ev.limits,
+        coverage_epoch: boot_ev.coverage_epoch,
+        manifest: boot_ev.manifest.clone(),
+        consumer_uid: current_euid(),
+        initial_heartbeat_mono_ns: monotonic_now_ns().expect("monotonic clock"),
+    })
+    .expect("create PublicationWriter");
+
+    sync_watermarks_for_evidence(&writer, &boot_ev);
+    let prep1 = PublicationWriter::verify_and_prepare(&boot_ev).expect("prepare gen 1");
+    let id1 = writer.publish(prep1).expect("publish gen 1");
+
+    let exe = env::current_exe().expect("current test executable");
+    let mut child = Command::new(exe)
+        .arg("--exact")
+        .arg("release_acquire_never_returns_mixed_pages")
+        .env("LSB_G10_CHILD_ROLE", "reader")
+        .env("LSB_G10_SYNC_DIR", &sync_dir)
+        .env("LSB_G10_COVERAGE_DIR", writer.coverage_dir())
+        .env("LSB_G10_SOCKET_PATH", &socket_path)
+        .env("LSB_G10_GEN1_PUB_ID", hex_encode(&id1.publication_id))
+        .spawn()
+        .expect("spawn G10 child reader process");
+
+    // Step 1: child acquired head=1.
+    wait_for_file(&sync_dir.join("step1_head_acquired"), Duration::from_secs(10));
+    writer.update_heartbeat(monotonic_now_ns().expect("heartbeat"));
+    touch_file(&sync_dir.join("step1_proceed"));
+
+    // Step 2: child pinned gen 1. Publish gen 2 while gen 1 is pinned.
+    wait_for_file(&sync_dir.join("step2_pinned"), Duration::from_secs(10));
+    assert_eq!(writer.pin_count_for(1).expect("pin count"), 1);
+    let desc_ev = build_g8_descendant_evidence(id1.publication_id);
+    let prep2 = PublicationWriter::verify_and_prepare(&desc_ev).expect("prepare gen 2");
+    let _id2 = writer.publish(prep2).expect("publish gen 2 while gen 1 pinned");
+    assert_eq!(writer.control_snapshot().latest_generation, 2);
+    writer.update_heartbeat(monotonic_now_ns().expect("heartbeat"));
+    touch_file(&sync_dir.join("step2_proceed"));
+
+    // Step 3: child copied gen 1 bytes.
+    wait_for_file(&sync_dir.join("step3_copied"), Duration::from_secs(10));
+    writer.update_heartbeat(monotonic_now_ns().expect("heartbeat"));
+    touch_file(&sync_dir.join("step3_proceed"));
+
+    // Step 4: child verified gen 1 and is about to release pin.
+    wait_for_file(&sync_dir.join("step4_before_release"), Duration::from_secs(10));
+    assert_eq!(writer.pin_count_for(1).expect("pin still held"), 1);
+    writer.update_heartbeat(monotonic_now_ns().expect("heartbeat"));
+    touch_file(&sync_dir.join("step4_proceed"));
+
+    // Wait for child to finish gen 1, then advance watermarks for gen 2.
+    wait_for_file(&sync_dir.join("child_gen1_done"), Duration::from_secs(10));
+    sync_watermarks_for_evidence(&writer, &desc_ev);
+    touch_file(&sync_dir.join("parent_gen2_watermarks_ready"));
+
+    let status = child.wait().expect("wait for G10 child process");
+    assert!(status.success(), "G10 child reader process exited with {status}");
+}
+
+#[test]
+fn pin_before_copy_prevents_generation_reuse() {
+    let sandbox = make_test_sandbox("pin_keep");
+    let data_root = sandbox.path().join("d");
+    let socket_path = sandbox.path().join("c.sock");
+
+    let mut boot_ev = build_g8_bootstrap_evidence();
+    boot_ev.limits.retained_publications = 3;
+
+    let writer = PublicationWriter::create(PublicationWriterConfig {
+        data_root,
+        socket_path: socket_path.clone(),
+        source: boot_ev.source,
+        limits: boot_ev.limits,
+        coverage_epoch: boot_ev.coverage_epoch,
+        manifest: boot_ev.manifest.clone(),
+        consumer_uid: current_euid(),
+        initial_heartbeat_mono_ns: monotonic_now_ns().expect("monotonic clock"),
+    })
+    .expect("create writer");
+    sync_watermarks_for_evidence(&writer, &boot_ev);
+
+    let prep1 = PublicationWriter::verify_and_prepare(&boot_ev).expect("prepare gen 1");
+    let id1 = writer.publish(prep1).expect("publish gen 1");
+    let gen1_path = writer.generation_path(1);
+    let gen1_sha_before = raw_sha256(&fs::read(&gen1_path).expect("read gen 1 file"));
+
+    let manifest =
+        LsManifest::new(boot_ev.manifest.clone(), &boot_ev.limits).expect("build manifest");
+    let client = PublicationClient::connect(PublicationClientConfig::with_defaults(
+        writer.coverage_dir().to_path_buf(),
+        socket_path,
+        boot_ev.source.source_uuid,
+        boot_ev.source.os_boot_id,
+        boot_ev.coverage_epoch,
+    ))
+    .expect("connect reader");
+
+    let (pinned_tx, pinned_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    let manifest_reader = manifest.clone();
+
+    let reader_thread = thread::spawn(move || {
+        let mut on_pin = move |gen_id: u64, _pin_id: u64| {
+            pinned_tx.send(gen_id).expect("notify pinned");
+            resume_rx.recv().expect("wait for resume");
+        };
+        let mut hooks = AcquireHooks { after_pin: Some(&mut on_pin), ..AcquireHooks::default() };
+        client
+            .acquire_latest_with_hooks(&manifest_reader, &mut hooks)
+            .expect("pinned gen 1 copy should succeed")
+    });
+
+    assert_eq!(pinned_rx.recv().expect("wait for gen 1 pin"), 1);
+
+    // Advance head to gen 2 and gen 3 while gen 1 is pinned.
+    let ev2 = build_descendant_step(&boot_ev, 2, 101, id1.publication_id);
+    let id2 = writer
+        .publish(PublicationWriter::verify_and_prepare(&ev2).expect("prep 2"))
+        .expect("publish 2");
+    let ev3 = build_descendant_step(&boot_ev, 3, 102, id2.publication_id);
+    let id3 = writer
+        .publish(PublicationWriter::verify_and_prepare(&ev3).expect("prep 3"))
+        .expect("publish 3");
+    assert_eq!(writer.control_snapshot().latest_generation, 3);
+
+    // Gen 1 file must still exist untouched and byte-identical.
+    let gen1_sha_during = raw_sha256(&fs::read(&gen1_path).expect("gen 1 still present"));
+    assert_eq!(gen1_sha_before, gen1_sha_during);
+
+    // Resume reader copy + verification + release.
+    writer.update_heartbeat(monotonic_now_ns().expect("heartbeat"));
+    resume_tx.send(()).expect("resume reader");
+    let snap1 = reader_thread.join().expect("reader thread join");
+    assert_eq!(snap1.identity().generation, 1);
+    assert_eq!(snap1.identity().publication_id, id1.publication_id);
+    assert_eq!(snap1.clock().slot, 100);
+    drop(snap1);
+
+    // After pin is released, publishing gen 4 reclaims unpinned old generations without reusing gen 1 path.
+    let ev4 = build_descendant_step(&boot_ev, 4, 103, id3.publication_id);
+    let id4 = writer
+        .publish(PublicationWriter::verify_and_prepare(&ev4).expect("prep 4"))
+        .expect("publish 4 after pin release");
+    assert_eq!(id4.generation, 4);
+    assert!(writer.generation_path(4).exists());
+}
+
+#[rstest]
+#[case::socket_disconnect(0)]
+#[case::writer_death(1)]
+fn disconnect_and_writer_death_revoke_execution(#[case] case_id: usize) {
+    let sandbox = make_test_sandbox(if case_id == 0 { "disc" } else { "wdead" });
+    let data_root = sandbox.path().join("d");
+    let socket_path = sandbox.path().join("c.sock");
+
+    let boot_ev = build_g8_bootstrap_evidence();
+    let writer = PublicationWriter::create(PublicationWriterConfig {
+        data_root,
+        socket_path: socket_path.clone(),
+        source: boot_ev.source,
+        limits: boot_ev.limits,
+        coverage_epoch: boot_ev.coverage_epoch,
+        manifest: boot_ev.manifest.clone(),
+        consumer_uid: current_euid(),
+        initial_heartbeat_mono_ns: monotonic_now_ns().expect("monotonic clock"),
+    })
+    .expect("create writer");
+    sync_watermarks_for_evidence(&writer, &boot_ev);
+
+    let prep1 = PublicationWriter::verify_and_prepare(&boot_ev).expect("prepare gen 1");
+    let id1 = writer.publish(prep1).expect("publish gen 1");
+
+    let manifest =
+        LsManifest::new(boot_ev.manifest.clone(), &boot_ev.limits).expect("build manifest");
+    let client = PublicationClient::connect(PublicationClientConfig::with_defaults(
+        writer.coverage_dir().to_path_buf(),
+        socket_path,
+        boot_ev.source.source_uuid,
+        boot_ev.source.os_boot_id,
+        boot_ev.coverage_epoch,
+    ))
+    .expect("connect reader");
+
+    let snapshot = client.acquire_latest(&manifest).expect("initial acquire should succeed");
+    let keys: Vec<[u8; 32]> = manifest.entries().iter().map(|m| m.key).collect();
+    let receipt =
+        snapshot.check_freshness(&keys).expect("freshness must pass before disconnect/death");
+    assert_eq!(receipt.identity, id1);
+
+    match case_id {
+        0 => {
+            client.disconnect().expect("disconnect client socket");
+            // Owned bytes remain readable for diagnostics.
+            assert_eq!(snapshot.identity().publication_id, id1.publication_id);
+            assert_eq!(snapshot.clock().slot, 100);
+            assert!(matches!(
+                snapshot.account(&[0x01u8; 32]).expect("diagnostic read"),
+                FrozenAccountRef::Present(a) if a.lamports == 42
+            ));
+
+            // Execution eligibility is immediately revoked.
+            let fresh_err = snapshot
+                .check_freshness(&keys)
+                .expect_err("freshness must fail after socket disconnect");
+            assert_eq!(fresh_err, SnapshotError::SourceChanged);
+
+            let acq_err =
+                client.acquire_latest(&manifest).expect_err("acquire after disconnect must fail");
+            assert!(matches!(
+                acq_err,
+                PublicationError::Revoked { reason: Invalidation::SourceChanged, .. }
+            ));
+        }
+        1 => {
+            // Simulate writer exit / death.
+            drop(writer);
+            // Owned bytes remain readable for diagnostics.
+            assert_eq!(snapshot.identity().publication_id, id1.publication_id);
+            assert_eq!(snapshot.clock().slot, 100);
+            assert!(matches!(
+                snapshot.account(&[0x01u8; 32]).expect("diagnostic read"),
+                FrozenAccountRef::Present(a) if a.lamports == 42
+            ));
+
+            // Execution eligibility is immediately revoked via control region Invalid + revocation++.
+            let fresh_err = snapshot
+                .check_freshness(&keys)
+                .expect_err("freshness must fail after writer death");
+            assert!(matches!(
+                fresh_err,
+                SnapshotError::Revoked { reason: Invalidation::SourceChanged, .. }
+            ));
+
+            let acq_err =
+                client.acquire_latest(&manifest).expect_err("acquire after writer death must fail");
+            assert!(matches!(
+                acq_err,
+                PublicationError::Revoked { reason: Invalidation::SourceChanged, .. }
+            ));
+        }
+        _ => unreachable!("unexpected case id"),
+    }
+}
+
+#[rstest]
+#[case::retained_publications_exhausted(0)]
+#[case::pins_per_reader_exhausted(1)]
+fn full_retention_fails_closed_without_overwrite(#[case] case_id: usize) {
+    let sandbox = make_test_sandbox(if case_id == 0 { "retfull" } else { "pinfull" });
+    let data_root = sandbox.path().join("d");
+    let socket_path = sandbox.path().join("c.sock");
+
+    let mut boot_ev = build_g8_bootstrap_evidence();
+    boot_ev.limits.retained_publications = 2;
+    boot_ev.limits.pins_per_reader = 1;
+
+    let writer = PublicationWriter::create(PublicationWriterConfig {
+        data_root,
+        socket_path: socket_path.clone(),
+        source: boot_ev.source,
+        limits: boot_ev.limits,
+        coverage_epoch: boot_ev.coverage_epoch,
+        manifest: boot_ev.manifest.clone(),
+        consumer_uid: current_euid(),
+        initial_heartbeat_mono_ns: monotonic_now_ns().expect("monotonic clock"),
+    })
+    .expect("create writer");
+    sync_watermarks_for_evidence(&writer, &boot_ev);
+
+    let id1 = writer
+        .publish(PublicationWriter::verify_and_prepare(&boot_ev).expect("prep 1"))
+        .expect("publish 1");
+    let ev2 = build_descendant_step(&boot_ev, 2, 101, id1.publication_id);
+    let id2 = writer
+        .publish(PublicationWriter::verify_and_prepare(&ev2).expect("prep 2"))
+        .expect("publish 2");
+
+    let gen1_path = writer.generation_path(1);
+    let gen2_path = writer.generation_path(2);
+    let gen1_sha = raw_sha256(&fs::read(&gen1_path).expect("read gen 1"));
+    let gen2_sha = raw_sha256(&fs::read(&gen2_path).expect("read gen 2"));
+
+    let mut pin_client =
+        PinClient::connect(&socket_path, Duration::from_millis(500)).expect("connect PinClient");
+    let pin1 = pin_client.pin(boot_ev.coverage_epoch, 1, id1.publication_id).expect("pin gen 1");
+    assert_eq!(pin1.generation, 1);
+
+    match case_id {
+        0 => {
+            // Gen 1 is pinned and Gen 2 is latest, so neither can be reclaimed; retained_publications=2 is full.
+            let ev3 = build_descendant_step(&boot_ev, 3, 102, id2.publication_id);
+            let prep3 = PublicationWriter::verify_and_prepare(&ev3).expect("prep 3");
+            let err = writer
+                .publish(prep3)
+                .expect_err("publishing beyond retained_publications must fail closed");
+            assert!(matches!(
+                err,
+                PublicationError::ResourceLimit {
+                    resource: "retained_publications",
+                    current: 3,
+                    limit: 2
+                }
+            ));
+
+            // Control region must already be Invalid with fatal_code == ResourceLimit and incremented revocation_epoch.
+            let ctrl = writer.control_snapshot();
+            assert_eq!(ctrl.state, Some(ControlState::Invalid));
+            assert_eq!(ctrl.fatal_code, Invalidation::ResourceLimit.code());
+            assert!(ctrl.revocation_epoch > 1);
+            assert_eq!(ctrl.latest_generation, 2);
+
+            // Existing files must be completely untouched and gen 3 must not exist.
+            assert_eq!(raw_sha256(&fs::read(&gen1_path).expect("gen 1 untouched")), gen1_sha);
+            assert_eq!(raw_sha256(&fs::read(&gen2_path).expect("gen 2 untouched")), gen2_sha);
+            assert!(!writer.generation_path(3).exists());
+        }
+        1 => {
+            // pins_per_reader == 1: second concurrent pin must fail closed with ResourceLimit.
+            let err = pin_client
+                .pin(boot_ev.coverage_epoch, 2, id2.publication_id)
+                .expect_err("second pin beyond pins_per_reader must fail");
+            assert!(matches!(err, PublicationError::ResourceLimit { .. }));
+
+            // Existing files must remain untouched.
+            assert_eq!(raw_sha256(&fs::read(&gen1_path).expect("gen 1 untouched")), gen1_sha);
+            assert_eq!(raw_sha256(&fs::read(&gen2_path).expect("gen 2 untouched")), gen2_sha);
+        }
+        _ => unreachable!("unexpected case id"),
+    }
+
+    let _ = pin_client.release_pin(boot_ev.coverage_epoch, pin1.pin_id);
 }

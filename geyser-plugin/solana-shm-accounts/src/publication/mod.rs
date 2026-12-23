@@ -1,11 +1,18 @@
 //! Versioned immutable SHM publication format `lsb-shm-v2.0`.
 
 pub mod codec;
+pub mod control;
 pub mod error;
 pub mod identity;
 pub mod layout;
+pub mod reader;
+pub mod writer;
 
 pub use codec::{CompletionEvidence, PublicationCodec, PublicationEvidence, ValidatedPage};
+pub use control::{
+    ControlRegionReader, ControlRegionWriter, ControlSnapshot, FileIdentity, IpcFrameHeader,
+    PinAck, PinClient, current_euid, monotonic_now_ns,
+};
 pub use error::{Invalidation, IpcErrorCode, PublicationError, SnapshotError};
 pub use identity::{
     AbsenceEvidence, AccountRecord, BankRecord, BaselineBatchRecord, CompletionRecord,
@@ -20,3 +27,8 @@ pub use layout::{
     IPC_MAGIC, IpcOpcode, Limits, PAGE_MAGIC, PresencePolicy, SYSVAR_OWNER, SourceClass, align64,
     align4096,
 };
+pub use reader::{
+    AcquireHooks, FrozenAccount, FrozenAccountRef, FrozenExecutionSnapshot, LsManifest,
+    PublicationClient, PublicationClientConfig, SourceHealthHandle,
+};
+pub use writer::{PreparedGeneration, PublicationWriter, PublicationWriterConfig};
