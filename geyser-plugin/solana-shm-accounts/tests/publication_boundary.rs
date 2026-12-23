@@ -1,0 +1,1292 @@
+//! V1 conformance and negative boundary tests for `lsb-shm-v2.0` (§2.1.9, §4.2).
+
+use std::fs;
+use std::path::PathBuf;
+
+use rstest::rstest;
+use solana_shm_accounts::layout::{SHM_FORMAT_VERSION, SHM_MAGIC};
+use solana_shm_accounts::publication::codec::{
+    CompletionEvidence, PublicationCodec, PublicationEvidence, compute_account_events_digest,
+    compute_canonical_account_digest, compute_delta_digest, compute_header_sha256,
+    compute_key_counts_digest, decode_account_record, decode_bank, decode_header,
+    decode_publication, encode_account_record, encode_bank, encode_header,
+    encode_key_counts_payload, encode_publication, validate_header_layout,
+};
+use solana_shm_accounts::publication::error::PublicationError;
+use solana_shm_accounts::publication::identity::{
+    AccountRecord, BankRecord, BaselineBatchRecord, CompletionRecord, EMPTY_DATA_SHA256,
+    GenerationHeader, KeyCountRecord, ManifestEntry, OwnedAccountRecord, OwnedBaselineBatch,
+    PathProof, PathProofNode, PublicationRecord, SourceRecord, domain_hash, hash_blockmeta,
+    hash_entries, hash_processed, hash_transactions, raw_sha256, schema_id,
+};
+use solana_shm_accounts::publication::layout::{
+    ACCOUNT_FLAG_BASELINE_PAIR, ACCOUNT_FLAG_LAST_WRITE_PAIR, ACCOUNT_FLAG_RAW_TOMBSTONE,
+    ACCOUNT_FLAG_SIGNATURE, ACCOUNT_FLAG_WRITE_VERSION, AccountSourceKind, AccountState,
+    BANK_FLAG_PARENT_ID_PRESENT, CLOCK_SYSVAR_KEY, COMPLETION_CHECKS_FULL,
+    COMPLETION_FLAG_HAS_ACCOUNT_CALLBACKS, COVERAGE_FLAG_FULL_MANIFEST_PRE_DROP, CompletionKind,
+    FORMAT_MAJOR, FORMAT_MINOR, GEN_HEADER_LEN, Limits, PAGE_MAGIC, PresencePolicy,
+    SOURCE_FLAG_RUNTIME_PROFILE_PRESENT, SYSVAR_OWNER, SourceClass,
+};
+
+fn fixture_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/publication_v2")
+}
+
+fn read_fixture(name: &str) -> Vec<u8> {
+    let path = fixture_dir().join(name);
+    fs::read(&path).expect("golden fixture file should exist and be readable")
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        write!(&mut out, "{b:02x}").expect("writing hex into String cannot fail");
+    }
+    out
+}
+
+fn recompute_outer_digests(buf: &mut [u8]) {
+    let body_sha = raw_sha256(&buf[GEN_HEADER_LEN..]);
+    buf[160..192].copy_from_slice(&body_sha);
+    let header_sha = compute_header_sha256(&buf[..GEN_HEADER_LEN]);
+    buf[192..224].copy_from_slice(&header_sha);
+}
+
+fn make_clock_raw(slot: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(40);
+    out.extend_from_slice(&slot.to_le_bytes());
+    out.extend_from_slice(&0i64.to_le_bytes());
+    out.extend_from_slice(&1u64.to_le_bytes());
+    out.extend_from_slice(&1u64.to_le_bytes());
+    out.extend_from_slice(&(slot as i64).to_le_bytes());
+    out
+}
+
+fn make_g8_bank(slot: u64) -> BankRecord {
+    let created_seq = slot * 10 + 1;
+    let blockmeta_seq = slot * 10 + 3;
+    let processed_seq = slot * 10 + 4;
+    BankRecord {
+        slot,
+        bank_id: slot,
+        parent_slot: slot - 1,
+        parent_bank_id: slot - 1,
+        flags: BANK_FLAG_PARENT_ID_PRESENT,
+        last_blockhash: [(slot & 0xff) as u8; 32],
+        parent_last_blockhash: [((slot - 1) & 0xff) as u8; 32],
+        bank_hash: [0u8; 32],
+        footer_digest: [0u8; 32],
+        created_seq,
+        processed_seq,
+        blockmeta_seq,
+        created_mono_ns: created_seq * 1000,
+        processed_mono_ns: processed_seq * 1000,
+        blockmeta_mono_ns: blockmeta_seq * 1000,
+    }
+}
+
+fn make_g8_clock_account(slot: u64) -> OwnedAccountRecord {
+    let data = make_clock_raw(slot);
+    let seq = slot * 10 + 2;
+    OwnedAccountRecord {
+        record: AccountRecord {
+            key: CLOCK_SYSVAR_KEY,
+            owner: SYSVAR_OWNER,
+            lamports: 1,
+            rent_epoch: 0,
+            data_offset: 0,
+            data_len: 40,
+            last_write_slot: slot,
+            last_write_bank_id: slot,
+            write_version: slot,
+            baseline_observed_slot: 0,
+            baseline_observed_bank_id: 0,
+            covered_observed_seq: seq,
+            signature: [0u8; 64],
+            data_sha256: raw_sha256(&data),
+            state: AccountState::Present,
+            source_kind: AccountSourceKind::CommittedStore,
+            executable: false,
+            flags: ACCOUNT_FLAG_LAST_WRITE_PAIR | ACCOUNT_FLAG_WRITE_VERSION,
+        },
+        data,
+    }
+}
+
+fn build_g8_bootstrap_evidence() -> PublicationEvidence {
+    let g1_key = [0x01u8; 32];
+    let g2_key = [0x04u8; 32];
+    let source = SourceRecord {
+        major: FORMAT_MAJOR,
+        minor: FORMAT_MINOR,
+        flags: SOURCE_FLAG_RUNTIME_PROFILE_PRESENT,
+        source_uuid: [0x07u8; 16],
+        os_boot_id: [0x08u8; 16],
+        genesis_hash: [0x09u8; 32],
+        validator_identity: [0x0au8; 32],
+        validator_git: [0x0bu8; 20],
+        plugin_git: [0x0cu8; 20],
+        build_manifest_hash: [0x0du8; 32],
+        runtime_profile_hash: [0x0eu8; 32],
+        deployment_binding_hash: [0x0fu8; 32],
+        source_start_mono_ns: 1,
+    };
+
+    let manifest = vec![
+        ManifestEntry {
+            key: g1_key,
+            roles: 1,
+            max_data_len: 3,
+            presence_policy: PresencePolicy::MustPresent,
+            source_class: SourceClass::AmmState,
+        },
+        ManifestEntry {
+            key: g2_key,
+            roles: 32,
+            max_data_len: 0,
+            presence_policy: PresencePolicy::AllowProvenAbsent,
+            source_class: SourceClass::ExternalDependency,
+        },
+        ManifestEntry {
+            key: CLOCK_SYSVAR_KEY,
+            roles: 8192,
+            max_data_len: 40,
+            presence_policy: PresencePolicy::MustPresent,
+            source_class: SourceClass::AmmState,
+        },
+    ];
+
+    let g1_data = vec![0x00u8, 0x01, 0xfe];
+    let g1_acc = OwnedAccountRecord {
+        record: AccountRecord {
+            key: g1_key,
+            owner: [0x02u8; 32],
+            lamports: 42,
+            rent_epoch: 9,
+            data_offset: 0,
+            data_len: 3,
+            last_write_slot: 99,
+            last_write_bank_id: 99,
+            write_version: 11,
+            baseline_observed_slot: 0,
+            baseline_observed_bank_id: 0,
+            covered_observed_seq: 990,
+            signature: [0u8; 64],
+            data_sha256: raw_sha256(&g1_data),
+            state: AccountState::Present,
+            source_kind: AccountSourceKind::CommittedStore,
+            executable: true,
+            flags: ACCOUNT_FLAG_LAST_WRITE_PAIR | ACCOUNT_FLAG_WRITE_VERSION,
+        },
+        data: g1_data,
+    };
+
+    let g2_acc = OwnedAccountRecord {
+        record: AccountRecord {
+            key: g2_key,
+            owner: [0u8; 32],
+            lamports: 0,
+            rent_epoch: 0,
+            data_offset: 0,
+            data_len: 0,
+            last_write_slot: 0,
+            last_write_bank_id: 0,
+            write_version: 0,
+            baseline_observed_slot: 99,
+            baseline_observed_bank_id: 99,
+            covered_observed_seq: 0,
+            signature: [0u8; 64],
+            data_sha256: EMPTY_DATA_SHA256,
+            state: AccountState::Absent,
+            source_kind: AccountSourceKind::FinalizedRpc,
+            executable: false,
+            flags: ACCOUNT_FLAG_BASELINE_PAIR,
+        },
+        data: Vec::new(),
+    };
+
+    let clock_99 = make_g8_clock_account(99);
+    let clock_100 = make_g8_clock_account(100);
+
+    let tx_empty = hash_transactions(&[]).expect("empty tx digest");
+    let ent_empty = hash_entries(&[]).expect("empty entries digest");
+
+    // PathProof node 99
+    let bank_99 = make_g8_bank(99);
+    let kc_99 = vec![
+        KeyCountRecord {
+            key: g1_key,
+            admitted: 1,
+            retained: 1,
+            last_ingress_seq: 990,
+            selected_write_version: 11,
+        },
+        KeyCountRecord {
+            key: g2_key,
+            admitted: 0,
+            retained: 0,
+            last_ingress_seq: 0,
+            selected_write_version: 0,
+        },
+        KeyCountRecord {
+            key: CLOCK_SYSVAR_KEY,
+            admitted: 1,
+            retained: 1,
+            last_ingress_seq: 992,
+            selected_write_version: 99,
+        },
+    ];
+    let delta_99 = vec![g1_acc.clone(), clock_99.clone()];
+    let events_99 = compute_account_events_digest(&[
+        (990, 990_000, g1_acc.clone()),
+        (992, 992_000, clock_99.clone()),
+    ])
+    .expect("events_99 digest");
+    let comp_99 = CompletionRecord {
+        kind: CompletionKind::DeltaProof,
+        checks: COMPLETION_CHECKS_FULL,
+        account_fence_seq: 993,
+        admitted_account_callbacks: 2,
+        retained_account_callbacks: 2,
+        signed_callbacks: 0,
+        null_callbacks: 2,
+        expected_transactions: 0,
+        observed_transactions: 0,
+        expected_entries: 0,
+        observed_entries: 0,
+        first_account_seq: 990,
+        last_account_seq: 992,
+        distinct_changed_keys: 2,
+        duplicate_account_callbacks: 0,
+        parent_publication_id: [0u8; 32],
+        baseline_root_digest: [0u8; 32],
+        key_counts_digest: compute_key_counts_digest(&kc_99).expect("kc_99 digest"),
+        account_events_digest: events_99,
+        transactions_digest: tx_empty,
+        entries_digest: ent_empty,
+        delta_digest: compute_delta_digest(&delta_99).expect("delta_99 digest"),
+        blockmeta_digest: hash_blockmeta(&bank_99, 0, 0),
+        processed_digest: hash_processed(&bank_99),
+        footer_digest: [0u8; 32],
+        normalization_path_digest: [0u8; 32],
+        first_account_mono_ns: 990_000,
+        last_account_mono_ns: 992_000,
+        seal_mono_ns: 994_001,
+        error_code: 0,
+        flags: COMPLETION_FLAG_HAS_ACCOUNT_CALLBACKS,
+    };
+
+    // PathProof node 100
+    let bank_100 = make_g8_bank(100);
+    let kc_100 = vec![
+        KeyCountRecord {
+            key: g1_key,
+            admitted: 0,
+            retained: 0,
+            last_ingress_seq: 0,
+            selected_write_version: 0,
+        },
+        KeyCountRecord {
+            key: g2_key,
+            admitted: 0,
+            retained: 0,
+            last_ingress_seq: 0,
+            selected_write_version: 0,
+        },
+        KeyCountRecord {
+            key: CLOCK_SYSVAR_KEY,
+            admitted: 1,
+            retained: 1,
+            last_ingress_seq: 1002,
+            selected_write_version: 100,
+        },
+    ];
+    let delta_100 = vec![clock_100.clone()];
+    let events_100 = compute_account_events_digest(&[(1002, 1_002_000, clock_100.clone())])
+        .expect("events_100 digest");
+    let delta_100_digest = compute_delta_digest(&delta_100).expect("delta_100 digest");
+    let comp_100 = CompletionRecord {
+        kind: CompletionKind::DeltaProof,
+        checks: COMPLETION_CHECKS_FULL,
+        account_fence_seq: 1003,
+        admitted_account_callbacks: 1,
+        retained_account_callbacks: 1,
+        signed_callbacks: 0,
+        null_callbacks: 1,
+        expected_transactions: 0,
+        observed_transactions: 0,
+        expected_entries: 0,
+        observed_entries: 0,
+        first_account_seq: 1002,
+        last_account_seq: 1002,
+        distinct_changed_keys: 1,
+        duplicate_account_callbacks: 0,
+        parent_publication_id: [0u8; 32],
+        baseline_root_digest: [0u8; 32],
+        key_counts_digest: compute_key_counts_digest(&kc_100).expect("kc_100 digest"),
+        account_events_digest: events_100,
+        transactions_digest: tx_empty,
+        entries_digest: ent_empty,
+        delta_digest: delta_100_digest,
+        blockmeta_digest: hash_blockmeta(&bank_100, 0, 0),
+        processed_digest: hash_processed(&bank_100),
+        footer_digest: [0u8; 32],
+        normalization_path_digest: [0u8; 32],
+        first_account_mono_ns: 1_002_000,
+        last_account_mono_ns: 1_002_000,
+        seal_mono_ns: 1_004_001,
+        error_code: 0,
+        flags: COMPLETION_FLAG_HAS_ACCOUNT_CALLBACKS,
+    };
+
+    let req0 = br#"{"id":1,"jsonrpc":"2.0","method":"getMultipleAccounts","params":[["4vJ9JU1bJJE96FWSJKvHsmmFADCg4gpZQff4P3bkLKi"],{"commitment":"finalized","encoding":"base64","minContextSlot":98}]}"#.to_vec();
+    let resp0 = br#"{"id":1,"jsonrpc":"2.0","result":{"context":{"slot":98},"value":[{"data":["AAH9","base64"],"executable":true,"lamports":41,"owner":"8qbHbw2BbbTHBW1sbeqakYXVKRQM8Ne7pLK7m6CVfeR","rentEpoch":9,"space":3}]}}"#.to_vec();
+    let req1 = br#"{"id":2,"jsonrpc":"2.0","method":"getMultipleAccounts","params":[["GgBaCs3NCBuZN12kCJgAW63ydqohFkHEdfdEXBPzLHq"],{"commitment":"finalized","encoding":"base64","minContextSlot":98}]}"#.to_vec();
+    let resp1 =
+        br#"{"id":2,"jsonrpc":"2.0","result":{"context":{"slot":99},"value":[null]}}"#.to_vec();
+    let req2 = br#"{"id":3,"jsonrpc":"2.0","method":"getMultipleAccounts","params":[["SysvarC1ock11111111111111111111111111111111"],{"commitment":"finalized","encoding":"base64","minContextSlot":98}]}"#.to_vec();
+    let resp2 = br#"{"id":3,"jsonrpc":"2.0","result":{"context":{"slot":99},"value":[{"data":["YwAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAQAAAAAAAABjAAAAAAAAAA==","base64"],"executable":false,"lamports":1,"owner":"Sysvar1111111111111111111111111111111111111","rentEpoch":0,"space":40}]}}"#.to_vec();
+
+    let baselines = vec![
+        OwnedBaselineBatch {
+            record: BaselineBatchRecord {
+                batch_id: 0,
+                context_slot: 98,
+                resolved_bank_id: 98,
+                first_key_index: 0,
+                key_count: 1,
+                request_offset: 0,
+                request_len: req0.len() as u64,
+                response_offset: 0,
+                response_len: resp0.len() as u64,
+                request_sha256: raw_sha256(&req0),
+                response_sha256: raw_sha256(&resp0),
+            },
+            raw_request: req0,
+            raw_response: resp0,
+        },
+        OwnedBaselineBatch {
+            record: BaselineBatchRecord {
+                batch_id: 1,
+                context_slot: 99,
+                resolved_bank_id: 99,
+                first_key_index: 1,
+                key_count: 1,
+                request_offset: 0,
+                request_len: req1.len() as u64,
+                response_offset: 0,
+                response_len: resp1.len() as u64,
+                request_sha256: raw_sha256(&req1),
+                response_sha256: raw_sha256(&resp1),
+            },
+            raw_request: req1,
+            raw_response: resp1,
+        },
+        OwnedBaselineBatch {
+            record: BaselineBatchRecord {
+                batch_id: 2,
+                context_slot: 99,
+                resolved_bank_id: 99,
+                first_key_index: 2,
+                key_count: 1,
+                request_offset: 0,
+                request_len: req2.len() as u64,
+                response_offset: 0,
+                response_len: resp2.len() as u64,
+                request_sha256: raw_sha256(&req2),
+                response_sha256: raw_sha256(&resp2),
+            },
+            raw_request: req2,
+            raw_response: resp2,
+        },
+    ];
+
+    PublicationEvidence {
+        generation: 1,
+        source,
+        coverage_epoch: 1,
+        activation_slot_exclusive: 97,
+        activation_seq: 1,
+        registration_request_id: 1,
+        coverage_flags: COVERAGE_FLAG_FULL_MANIFEST_PRE_DROP,
+        anchor_slot: 100,
+        anchor_bank_id: 100,
+        anchor_last_blockhash: [0x64u8; 32],
+        limits: Limits::hard_limits(),
+        bank: bank_100,
+        completion: CompletionEvidence {
+            kind: CompletionKind::BootstrapRoot,
+            account_fence_seq: 1003,
+            signed_callbacks: 0,
+            null_callbacks: 1,
+            expected_transactions: 0,
+            observed_transactions: 0,
+            expected_entries: 0,
+            observed_entries: 0,
+            first_account_seq: 1002,
+            last_account_seq: 1002,
+            duplicate_account_callbacks: 0,
+            parent_publication_id: [0u8; 32],
+            account_events_digest: events_100,
+            transactions_digest: tx_empty,
+            entries_digest: ent_empty,
+            delta_digest: delta_100_digest,
+            first_account_mono_ns: 1_002_000,
+            last_account_mono_ns: 1_002_000,
+            seal_mono_ns: 1_004_001,
+        },
+        manifest,
+        accounts: vec![g1_acc, g2_acc, clock_100],
+        key_counts: kc_100,
+        baselines,
+        path_proof: Some(PathProof {
+            nodes: vec![
+                PathProofNode {
+                    bank: bank_99,
+                    completion: comp_99,
+                    key_counts: kc_99,
+                    delta_accounts: delta_99,
+                },
+                PathProofNode {
+                    bank: bank_100,
+                    completion: comp_100,
+                    key_counts: vec![
+                        KeyCountRecord {
+                            key: g1_key,
+                            admitted: 0,
+                            retained: 0,
+                            last_ingress_seq: 0,
+                            selected_write_version: 0,
+                        },
+                        KeyCountRecord {
+                            key: g2_key,
+                            admitted: 0,
+                            retained: 0,
+                            last_ingress_seq: 0,
+                            selected_write_version: 0,
+                        },
+                        KeyCountRecord {
+                            key: CLOCK_SYSVAR_KEY,
+                            admitted: 1,
+                            retained: 1,
+                            last_ingress_seq: 1002,
+                            selected_write_version: 100,
+                        },
+                    ],
+                    delta_accounts: delta_100,
+                },
+            ],
+        }),
+        published_mono_ns: 1_004_002,
+        publish_ingress_high_seq: 1004,
+        revocation_epoch: 1,
+    }
+}
+
+fn build_g8_descendant_evidence(parent_pub_id: [u8; 32]) -> PublicationEvidence {
+    let mut ev = build_g8_bootstrap_evidence();
+    let clock_101 = make_g8_clock_account(101);
+    let bank_101 = make_g8_bank(101);
+    let g1_key = [0x01u8; 32];
+    let g2_key = [0x04u8; 32];
+    let events_101 = compute_account_events_digest(&[(1012, 1_012_000, clock_101.clone())])
+        .expect("events_101 digest");
+    let delta_101_digest =
+        compute_delta_digest(std::slice::from_ref(&clock_101)).expect("delta_101");
+
+    ev.generation = 2;
+    ev.bank = bank_101;
+    ev.accounts[2] = clock_101;
+    ev.key_counts = vec![
+        KeyCountRecord {
+            key: g1_key,
+            admitted: 0,
+            retained: 0,
+            last_ingress_seq: 0,
+            selected_write_version: 0,
+        },
+        KeyCountRecord {
+            key: g2_key,
+            admitted: 0,
+            retained: 0,
+            last_ingress_seq: 0,
+            selected_write_version: 0,
+        },
+        KeyCountRecord {
+            key: CLOCK_SYSVAR_KEY,
+            admitted: 1,
+            retained: 1,
+            last_ingress_seq: 1012,
+            selected_write_version: 101,
+        },
+    ];
+    ev.completion = CompletionEvidence {
+        kind: CompletionKind::Descendant,
+        account_fence_seq: 1013,
+        signed_callbacks: 0,
+        null_callbacks: 1,
+        expected_transactions: 0,
+        observed_transactions: 0,
+        expected_entries: 0,
+        observed_entries: 0,
+        first_account_seq: 1012,
+        last_account_seq: 1012,
+        duplicate_account_callbacks: 0,
+        parent_publication_id: parent_pub_id,
+        account_events_digest: events_101,
+        transactions_digest: hash_transactions(&[]).expect("empty tx"),
+        entries_digest: hash_entries(&[]).expect("empty entries"),
+        delta_digest: delta_101_digest,
+        first_account_mono_ns: 1_012_000,
+        last_account_mono_ns: 1_012_000,
+        seal_mono_ns: 1_014_001,
+    };
+    ev.path_proof = None;
+    ev.published_mono_ns = 1_014_002;
+    ev.publish_ingress_high_seq = 1014;
+    ev
+}
+
+#[test]
+fn golden_v2_present_signed_bytes() {
+    assert_eq!(
+        hex_encode(&schema_id()),
+        "486ccaafefc0948d9a0ffef3ffadcccfddc5edb9cdfa7b83e2b3a9d1381b1845"
+    );
+
+    let fixture = read_fixture("G1-present-signed.bin");
+    assert_eq!(fixture.len(), 259);
+    assert_eq!(
+        hex_encode(&raw_sha256(&fixture)),
+        "9adb5891f8198317218004618850b53454308cec9de95ec82b0f2e8c9fb0f844"
+    );
+
+    let data = vec![0x00u8, 0x01, 0xfe];
+    let data_sha = raw_sha256(&data);
+    assert_eq!(
+        hex_encode(&data_sha),
+        "5a4619fe8105da7516b3f3e4e8f79e47c542b20e615aa49aab8be3dfb5990215"
+    );
+
+    let rec = AccountRecord {
+        key: [0x01u8; 32],
+        owner: [0x02u8; 32],
+        lamports: 42,
+        rent_epoch: 9,
+        data_offset: 4096,
+        data_len: 3,
+        last_write_slot: 100,
+        last_write_bank_id: 7,
+        write_version: 11,
+        baseline_observed_slot: 0,
+        baseline_observed_bank_id: 0,
+        covered_observed_seq: 12,
+        signature: [0x03u8; 64],
+        data_sha256: data_sha,
+        state: AccountState::Present,
+        source_kind: AccountSourceKind::CommittedStore,
+        executable: true,
+        flags: ACCOUNT_FLAG_LAST_WRITE_PAIR | ACCOUNT_FLAG_WRITE_VERSION | ACCOUNT_FLAG_SIGNATURE,
+    };
+
+    let mut encoded = encode_account_record(&rec).to_vec();
+    encoded.extend_from_slice(&data);
+    assert_eq!(encoded, fixture);
+
+    let decoded = decode_account_record(&fixture[..256]).expect("G1 record should decode");
+    assert_eq!(decoded, rec);
+
+    let digest = compute_canonical_account_digest(&OwnedAccountRecord { record: decoded, data })
+        .expect("G1 canonical digest");
+    assert_eq!(
+        hex_encode(&digest),
+        "246c111a7ac08c578f9ef29b41d3c71728acd1b7f53e7ece6dea9c9fc2d6dece"
+    );
+}
+
+#[test]
+fn golden_v2_absent_rpc_bytes() {
+    let fixture = read_fixture("G2-absent-rpc.bin");
+    assert_eq!(fixture.len(), 256);
+    assert_eq!(
+        hex_encode(&raw_sha256(&fixture)),
+        "ec88c2d6e933d28eedac532d75edc260d53b3daae4c645bf671fc068cccfdc82"
+    );
+
+    let rec = AccountRecord {
+        key: [0x04u8; 32],
+        owner: [0u8; 32],
+        lamports: 0,
+        rent_epoch: 0,
+        data_offset: 0,
+        data_len: 0,
+        last_write_slot: 0,
+        last_write_bank_id: 0,
+        write_version: 0,
+        baseline_observed_slot: 90,
+        baseline_observed_bank_id: 6,
+        covered_observed_seq: 0,
+        signature: [0u8; 64],
+        data_sha256: EMPTY_DATA_SHA256,
+        state: AccountState::Absent,
+        source_kind: AccountSourceKind::FinalizedRpc,
+        executable: false,
+        flags: ACCOUNT_FLAG_BASELINE_PAIR,
+    };
+    assert_eq!(encode_account_record(&rec).as_slice(), fixture.as_slice());
+
+    let decoded = decode_account_record(&fixture).expect("G2 record should decode");
+    assert_eq!(decoded, rec);
+    let digest =
+        compute_canonical_account_digest(&OwnedAccountRecord { record: decoded, data: Vec::new() })
+            .expect("G2 canonical digest");
+    assert_eq!(
+        hex_encode(&digest),
+        "e72d0b43b7bf93dfcdccb927a22d9fdd85dfeca9702a720f7395315297df73b3"
+    );
+}
+
+#[test]
+fn golden_v2_tombstone_preserves_raw_bytes() {
+    let fixture = read_fixture("G3-absent-tombstone.bin");
+    assert_eq!(fixture.len(), 259);
+    assert_eq!(
+        hex_encode(&raw_sha256(&fixture)),
+        "95b0a6aa7120392f53326e122da1a59fba916128a159a0a298d41d4d44958131"
+    );
+
+    let data = vec![0x00u8, 0x01, 0xfe];
+    let rec = AccountRecord {
+        key: [0x01u8; 32],
+        owner: [0x02u8; 32],
+        lamports: 0,
+        rent_epoch: 9,
+        data_offset: 4096,
+        data_len: 3,
+        last_write_slot: 100,
+        last_write_bank_id: 7,
+        write_version: 11,
+        baseline_observed_slot: 0,
+        baseline_observed_bank_id: 0,
+        covered_observed_seq: 12,
+        signature: [0x03u8; 64],
+        data_sha256: raw_sha256(&data),
+        state: AccountState::Absent,
+        source_kind: AccountSourceKind::CommittedStore,
+        executable: true,
+        flags: ACCOUNT_FLAG_LAST_WRITE_PAIR
+            | ACCOUNT_FLAG_WRITE_VERSION
+            | ACCOUNT_FLAG_SIGNATURE
+            | ACCOUNT_FLAG_RAW_TOMBSTONE,
+    };
+
+    let mut encoded = encode_account_record(&rec).to_vec();
+    encoded.extend_from_slice(&data);
+    assert_eq!(encoded, fixture);
+
+    let decoded = decode_account_record(&fixture[..256]).expect("G3 record should decode");
+    assert_eq!(decoded, rec);
+    let g3_digest = compute_canonical_account_digest(&OwnedAccountRecord { record: decoded, data })
+        .expect("G3 canonical digest");
+    assert_eq!(
+        hex_encode(&g3_digest),
+        "8b771c624f7663c9030f4ce16644d866c968b3c0d0c4e0ee886f56cbbab3d777"
+    );
+
+    // Confirm G3 digest differs from G2 RPC absence digest.
+    let g2_decoded = decode_account_record(&read_fixture("G2-absent-rpc.bin")).expect("G2");
+    let g2_digest = compute_canonical_account_digest(&OwnedAccountRecord {
+        record: g2_decoded,
+        data: Vec::new(),
+    })
+    .expect("G2 digest");
+    assert_ne!(g3_digest, g2_digest);
+}
+
+#[test]
+fn golden_v2_zero_write_counts_bytes() {
+    let fixture = read_fixture("G4-zero-counts.bin");
+    assert_eq!(fixture.len(), 136);
+    assert_eq!(
+        hex_encode(&raw_sha256(&fixture)),
+        "b11b65d231011a1a5796aa53167d51d34797141979600f3258e221c80b3019f4"
+    );
+
+    let counts = vec![
+        KeyCountRecord {
+            key: [0x01u8; 32],
+            admitted: 0,
+            retained: 0,
+            last_ingress_seq: 0,
+            selected_write_version: 0,
+        },
+        KeyCountRecord {
+            key: [0x04u8; 32],
+            admitted: 0,
+            retained: 0,
+            last_ingress_seq: 0,
+            selected_write_version: 0,
+        },
+    ];
+    let payload = encode_key_counts_payload(&counts).expect("encode G4 counts");
+    assert_eq!(payload, fixture);
+
+    let digest = compute_key_counts_digest(&counts).expect("G4 counts digest");
+    assert_eq!(
+        hex_encode(&digest),
+        "7173815bda43d31d77923e6807c9e58cec2579f63f5eda4f5d8970d92c4ddfca"
+    );
+
+    let empty_events = compute_account_events_digest(&[]).expect("empty account-events digest");
+    assert_eq!(
+        hex_encode(&empty_events),
+        "b40d81d3dcf67237bf2f5e720a98ed585a725e1e1d106d865be219b1f21aa1d8"
+    );
+}
+
+#[test]
+fn golden_v2_bank_zero_id_is_present() {
+    let fixture = read_fixture("G5-bank-zero-id.bin");
+    assert_eq!(fixture.len(), 256);
+    assert_eq!(
+        hex_encode(&raw_sha256(&fixture)),
+        "3fead4b9b82610ddc5e87765808645ee20f1b3f9daf64ab8888b48deaa47da6a"
+    );
+
+    let bank = BankRecord {
+        slot: 100,
+        bank_id: 0,
+        parent_slot: 99,
+        parent_bank_id: 0,
+        flags: BANK_FLAG_PARENT_ID_PRESENT,
+        last_blockhash: [0x05u8; 32],
+        parent_last_blockhash: [0x06u8; 32],
+        bank_hash: [0u8; 32],
+        footer_digest: [0u8; 32],
+        created_seq: 1,
+        processed_seq: 3,
+        blockmeta_seq: 2,
+        created_mono_ns: 10,
+        processed_mono_ns: 30,
+        blockmeta_mono_ns: 20,
+    };
+
+    let encoded = encode_bank(&bank);
+    assert_eq!(encoded.as_slice(), fixture.as_slice());
+
+    let decoded = decode_bank(&fixture, true).expect("G5 bank with bank_id=0 should decode");
+    assert_eq!(decoded, bank);
+    assert_eq!(
+        hex_encode(&domain_hash("bank", &encoded)),
+        "eab774333c19873da43528f3385c5c6465b8469d13f3fbe2f00e3c063c601191"
+    );
+}
+
+#[test]
+fn golden_v2_header_offsets_and_padding() {
+    let fixture = read_fixture("G6-header.bin");
+    assert_eq!(fixture.len(), 256);
+    assert_eq!(
+        hex_encode(&raw_sha256(&fixture)),
+        "2c4c9aa9fb1603b8cac875bd409e18077d2477a992b1ac5d20d5270d61606d25"
+    );
+
+    // Synthetic body for G6: 4096-byte file, G1 data [00, 01, fe] at offset 2688, zeros elsewhere.
+    let mut body = vec![0u8; 4096 - GEN_HEADER_LEN];
+    body[2688 - GEN_HEADER_LEN..2688 - GEN_HEADER_LEN + 3].copy_from_slice(&[0x00, 0x01, 0xfe]);
+    let body_sha = raw_sha256(&body);
+
+    let mut hdr = GenerationHeader {
+        magic: PAGE_MAGIC,
+        major: FORMAT_MAJOR,
+        minor: FORMAT_MINOR,
+        header_len: 256,
+        file_len: 4096,
+        publication_offset: 256,
+        source_offset: 512,
+        coverage_offset: 768,
+        bank_offset: 1024,
+        completion_offset: 1280,
+        limits_offset: 1792,
+        manifest_offset: 1920,
+        accounts_offset: 2048,
+        key_counts_offset: 2560,
+        baseline_offset: 2688,
+        blob_offset: 2688,
+        blob_len: 3,
+        key_count: 2,
+        baseline_count: 0,
+        account_stride: 256,
+        manifest_stride: 64,
+        key_count_stride: 64,
+        baseline_stride: 128,
+        generation: 1,
+        total_account_data_len: 3,
+        body_sha256: body_sha,
+        header_sha256: [0u8; 32],
+        normalization_path_offset: 0,
+        normalization_path_len: 0,
+        normalization_node_count: 0,
+    };
+    let mut encoded = encode_header(&hdr);
+    hdr.header_sha256 = compute_header_sha256(&encoded);
+    encoded[192..224].copy_from_slice(&hdr.header_sha256);
+    assert_eq!(encoded.as_slice(), fixture.as_slice());
+
+    let decoded = decode_header(&fixture).expect("G6 header should decode");
+    assert_eq!(decoded, hdr);
+    validate_header_layout(&decoded, 4096).expect("G6 header layout must validate");
+
+    // G6 is explicitly not a valid full publication page.
+    let mut full_g6 = encoded.to_vec();
+    full_g6.extend_from_slice(&body);
+    let err = PublicationCodec::decode(&full_g6)
+        .expect_err("synthetic G6 page must be rejected as full publication");
+    assert!(matches!(err, PublicationError::InvalidLimits { .. }));
+}
+
+#[test]
+fn golden_v2_publication_identity_bytes() {
+    let fixture = read_fixture("G7-publication.bin");
+    assert_eq!(fixture.len(), 256);
+    assert_eq!(
+        hex_encode(&raw_sha256(&fixture)),
+        "9bbe8fc1b6ab3a695a1daaa08c66cc2b76aea899985ef43304f8a8b104407c9d"
+    );
+
+    let mut pub_rec = PublicationRecord {
+        generation: 1,
+        source_digest: [0x10u8; 32],
+        coverage_digest: [0x11u8; 32],
+        bank_record_digest: [0x12u8; 32],
+        completion_digest: [0x13u8; 32],
+        account_map_digest: [0x14u8; 32],
+        clock_account_digest: [0x15u8; 32],
+        published_mono_ns: 1000,
+        publish_ingress_high_seq: 42,
+        revocation_epoch: 1,
+        publication_id: [0u8; 32],
+    };
+    let mut encoded = encode_publication(&pub_rec);
+    pub_rec.publication_id = domain_hash("publication", &encoded[..224]);
+    encoded[224..256].copy_from_slice(&pub_rec.publication_id);
+
+    assert_eq!(encoded.as_slice(), fixture.as_slice());
+    assert_eq!(
+        hex_encode(&pub_rec.publication_id),
+        "d2949cdc757979ad7153c79f81303730b612aeaeabd8fccf3630de902357fa82"
+    );
+
+    let decoded = decode_publication(&fixture).expect("G7 publication record should decode");
+    assert_eq!(decoded, pub_rec);
+}
+
+#[test]
+fn golden_v2_bootstrap_descendant_interop() {
+    let bootstrap_fixture = read_fixture("G8-bootstrap.bin");
+    let descendant_fixture = read_fixture("G8-descendant.bin");
+    assert_eq!(bootstrap_fixture.len(), 8192);
+    assert_eq!(descendant_fixture.len(), 8192);
+    assert_eq!(
+        hex_encode(&raw_sha256(&bootstrap_fixture)),
+        "385ef20bf4824bf28cdffb21ff0c88ca4d74b4716623391bd2ffee8416eae65e"
+    );
+    assert_eq!(
+        hex_encode(&raw_sha256(&descendant_fixture)),
+        "367599164fa823b9cf236ff0026744e8c3ef34e57d846c8543ca7e9872501c01"
+    );
+
+    // 1. Decode fixtures directly and check exact semantic digests.
+    let decoded_boot =
+        PublicationCodec::decode(&bootstrap_fixture).expect("G8-bootstrap.bin must decode");
+    assert_eq!(
+        hex_encode(&decoded_boot.identity().publication_id),
+        "3f70b88ce809b7742bc41cd607d36aac4ecdd7fb9bef13d8143dce684db8856d"
+    );
+    assert_eq!(
+        hex_encode(&decoded_boot.coverage().baseline_digest),
+        "c052a37bd73eec480f43871a74a3dbc577d847655dac1c11870262ead20cd187"
+    );
+    assert_eq!(
+        hex_encode(&decoded_boot.completion().normalization_path_digest),
+        "f8ade607c3c9ef41761e577bb34ac00c4e7442dc379713a79db7c942ee880fe0"
+    );
+    assert_eq!(decoded_boot.header().normalization_path_len, 2851);
+    assert_eq!(decoded_boot.clock().slot, 100);
+
+    let decoded_desc =
+        PublicationCodec::decode(&descendant_fixture).expect("G8-descendant.bin must decode");
+    assert_eq!(
+        hex_encode(&decoded_desc.identity().publication_id),
+        "8d4112457964ce836fe0b19ba9cf6de65370fe32c06d7064978bd6d66183e34b"
+    );
+    assert_eq!(
+        decoded_desc.completion().parent_publication_id,
+        decoded_boot.identity().publication_id
+    );
+    assert_eq!(decoded_desc.clock().slot, 101);
+
+    // 2. Independently re-encode from PublicationEvidence and assert byte-for-byte identity.
+    let boot_ev = build_g8_bootstrap_evidence();
+    let (encoded_boot, validated_boot) =
+        PublicationCodec::encode_from_evidence(&boot_ev).expect("encode G8 bootstrap");
+    assert_eq!(encoded_boot, bootstrap_fixture);
+    assert_eq!(validated_boot, decoded_boot);
+
+    let desc_ev = build_g8_descendant_evidence(validated_boot.identity().publication_id);
+    let (encoded_desc, validated_desc) =
+        PublicationCodec::encode_from_evidence(&desc_ev).expect("encode G8 descendant");
+    assert_eq!(encoded_desc, descendant_fixture);
+    assert_eq!(validated_desc, decoded_desc);
+}
+
+#[test]
+fn v1_file_is_rejected_by_publication_reader() {
+    let mut v1_bytes = vec![0u8; 4096];
+    v1_bytes[0..8].copy_from_slice(&SHM_MAGIC.to_le_bytes());
+    v1_bytes[8..16].copy_from_slice(&SHM_FORMAT_VERSION.to_le_bytes());
+
+    let err = PublicationCodec::decode(&v1_bytes)
+        .expect_err("v1 SHM file must be rejected by v2 publication codec");
+    assert!(matches!(
+        err,
+        PublicationError::UnsupportedFormat { magic, .. }
+            if magic == SHM_MAGIC.to_le_bytes()
+    ));
+}
+
+#[rstest]
+#[case::major_v1(0)]
+#[case::minor_v1(1)]
+#[case::source_unknown_flag(2)]
+#[case::source_unset_runtime_profile(3)]
+#[case::header_reserved_nonzero(4)]
+#[case::bank_reserved_nonzero(5)]
+#[case::account_reserved_nonzero(6)]
+#[case::completion_reserved_nonzero(7)]
+#[case::account_unset_optional_nonzero(8)]
+fn unknown_minor_flags_and_reserved_are_rejected(#[case] case_id: usize) {
+    let mut buf = read_fixture("G8-bootstrap.bin");
+    match case_id {
+        0 => {
+            buf[8..10].copy_from_slice(&1u16.to_le_bytes());
+            recompute_outer_digests(&mut buf);
+            let err = PublicationCodec::decode(&buf).expect_err("major=1 must fail");
+            assert!(matches!(err, PublicationError::UnsupportedFormat { major: 1, .. }));
+        }
+        1 => {
+            buf[10..12].copy_from_slice(&1u16.to_le_bytes());
+            recompute_outer_digests(&mut buf);
+            let err = PublicationCodec::decode(&buf).expect_err("minor=1 must fail");
+            assert!(matches!(err, PublicationError::UnsupportedFormat { minor: 1, .. }));
+        }
+        2 => {
+            // Source flags at 512 + 4: set unknown bit1.
+            buf[516..520].copy_from_slice(&0x03u32.to_le_bytes());
+            recompute_outer_digests(&mut buf);
+            let err = PublicationCodec::decode(&buf).expect_err("unknown source flag must fail");
+            assert!(matches!(
+                err,
+                PublicationError::UnknownFlags { section: "source", flags: 0x03 }
+            ));
+        }
+        3 => {
+            // Clear source runtime_profile_present bit0 while keeping runtime_profile_hash non-zero.
+            buf[516..520].copy_from_slice(&0u32.to_le_bytes());
+            recompute_outer_digests(&mut buf);
+            let err = PublicationCodec::decode(&buf)
+                .expect_err("non-zero runtime_profile_hash with flag=0 must fail");
+            assert!(matches!(
+                err,
+                PublicationError::NonZeroUnsetOptional {
+                    section: "source",
+                    field: "runtime_profile_hash"
+                }
+            ));
+        }
+        4 => {
+            buf[244] = 1;
+            recompute_outer_digests(&mut buf);
+            let err = PublicationCodec::decode(&buf).expect_err("header reserved!=0 must fail");
+            assert!(matches!(err, PublicationError::NonZeroReserved { section: "header" }));
+        }
+        5 => {
+            // Bank reserved starts at 1024 + 216 = 1240.
+            buf[1240] = 0xff;
+            recompute_outer_digests(&mut buf);
+            let err = PublicationCodec::decode(&buf).expect_err("bank reserved!=0 must fail");
+            assert!(matches!(err, PublicationError::NonZeroReserved { section: "bank" }));
+        }
+        6 => {
+            // First account record starts at 2112; reserved at +244.
+            buf[2112 + 244] = 1;
+            recompute_outer_digests(&mut buf);
+            let err = PublicationCodec::decode(&buf).expect_err("account reserved!=0 must fail");
+            assert!(matches!(err, PublicationError::NonZeroReserved { section: "account" }));
+        }
+        7 => {
+            // Completion starts at 1280; reserved at +496.
+            buf[1280 + 496] = 1;
+            recompute_outer_digests(&mut buf);
+            let err = PublicationCodec::decode(&buf).expect_err("completion reserved!=0 must fail");
+            assert!(matches!(err, PublicationError::NonZeroReserved { section: "completion" }));
+        }
+        8 => {
+            // Account[0] has signature flag=0, set a non-zero byte in signature (+144).
+            buf[2112 + 144] = 0xaa;
+            recompute_outer_digests(&mut buf);
+            let err =
+                PublicationCodec::decode(&buf).expect_err("non-zero unset signature must fail");
+            assert!(matches!(
+                err,
+                PublicationError::NonZeroUnsetOptional { section: "account", field: "signature" }
+            ));
+        }
+        _ => unreachable!("unexpected case id"),
+    }
+}
+
+#[rstest]
+#[case::blob_len_overflow(0)]
+#[case::aliased_account_offset(1)]
+#[case::non_canonical_gap_offset(2)]
+#[case::trailing_garbage_in_page_pad(3)]
+#[case::truncated_file_length(4)]
+fn offset_overflow_overlap_and_length_are_rejected(#[case] case_id: usize) {
+    let mut buf = read_fixture("G8-bootstrap.bin");
+    match case_id {
+        0 => {
+            // Set blob_len = u64::MAX to trigger checked_add overflow in header layout validation.
+            buf[112..120].copy_from_slice(&u64::MAX.to_le_bytes());
+            recompute_outer_digests(&mut buf);
+            let err = PublicationCodec::decode(&buf).expect_err("blob_len overflow must fail");
+            assert!(matches!(err, PublicationError::ArithmeticOverflow { context: "blob_end" }));
+        }
+        1 => {
+            // Point Account[2] (Clock, offset 2112 + 2*256 + 80) to Account[0]'s offset (3456) to alias/overlap.
+            let acc2_off = 2112 + 2 * 256;
+            buf[acc2_off + 80..acc2_off + 88].copy_from_slice(&3456u64.to_le_bytes());
+            recompute_outer_digests(&mut buf);
+            let err = PublicationCodec::decode(&buf).expect_err("aliased blob slice must fail");
+            assert!(matches!(
+                err,
+                PublicationError::OverlappingOrAliasedSlice { section: "account_data" }
+            ));
+        }
+        2 => {
+            // Shift Account[2] data_offset forward by 64 bytes (skipping canonical offset 3520 -> 3584).
+            let acc2_off = 2112 + 2 * 256;
+            buf[acc2_off + 80..acc2_off + 88].copy_from_slice(&3584u64.to_le_bytes());
+            recompute_outer_digests(&mut buf);
+            let err = PublicationCodec::decode(&buf).expect_err("non-canonical offset must fail");
+            assert!(matches!(
+                err,
+                PublicationError::InvalidOffset {
+                    section: "account_data",
+                    expected: 3520,
+                    actual: 3584
+                }
+            ));
+        }
+        3 => {
+            // Flip a byte in trailing 4096 file padding (after blob_offset + blob_len = 3456 + 4259 = 7715).
+            buf[8000] = 0x42;
+            recompute_outer_digests(&mut buf);
+            let err = PublicationCodec::decode(&buf).expect_err("trailing garbage must fail");
+            assert!(matches!(err, PublicationError::NonZeroPadding { section: "file_tail" }));
+        }
+        4 => {
+            // Truncate file by 64 bytes without changing header.file_len.
+            buf.truncate(8192 - 64);
+            let err = PublicationCodec::decode(&buf).expect_err("truncated file must fail");
+            assert!(matches!(
+                err,
+                PublicationError::InvalidLength {
+                    section: "file_len",
+                    expected: 8192,
+                    actual: 8128
+                }
+            ));
+        }
+        _ => unreachable!("unexpected case id"),
+    }
+}
+
+#[rstest]
+#[case::header_sha256_tamper(0)]
+#[case::body_sha256_tamper(1)]
+#[case::source_digest_tamper(2)]
+#[case::account_data_sha256_tamper(3)]
+#[case::publication_id_tamper(4)]
+#[case::key_counts_digest_tamper(5)]
+fn header_body_and_record_digest_mismatch_are_rejected(#[case] case_id: usize) {
+    let mut buf = read_fixture("G8-bootstrap.bin");
+    match case_id {
+        0 => {
+            buf[192] ^= 0x01;
+            let err = PublicationCodec::decode(&buf).expect_err("header_sha256 tamper must fail");
+            assert!(matches!(err, PublicationError::DigestMismatch { section: "header" }));
+        }
+        1 => {
+            // Mutate a byte in body without recomputing body_sha256.
+            buf[512 + 240] ^= 0x01;
+            let err = PublicationCodec::decode(&buf).expect_err("body_sha256 tamper must fail");
+            assert!(matches!(err, PublicationError::DigestMismatch { section: "body" }));
+        }
+        2 => {
+            // Tamper Publication.source_digest at 256 + 8.
+            buf[264] ^= 0x01;
+            recompute_outer_digests(&mut buf);
+            let err = PublicationCodec::decode(&buf).expect_err("source_digest tamper must fail");
+            assert!(matches!(err, PublicationError::DigestMismatch { section: "source" }));
+        }
+        3 => {
+            // Tamper Account[0].data_sha256 at 2112 + 208.
+            buf[2112 + 208] ^= 0x01;
+            recompute_outer_digests(&mut buf);
+            let err = PublicationCodec::decode(&buf).expect_err("account data_sha256 tamper");
+            assert!(matches!(err, PublicationError::DigestMismatch { section: "account_data" }));
+        }
+        4 => {
+            // Tamper Publication.publication_id at 256 + 224.
+            buf[256 + 224] ^= 0x01;
+            recompute_outer_digests(&mut buf);
+            let err = PublicationCodec::decode(&buf).expect_err("publication_id tamper must fail");
+            assert!(matches!(err, PublicationError::DigestMismatch { section: "publication_id" }));
+        }
+        5 => {
+            // Tamper Completion.key_counts_digest at 1280 + 176.
+            buf[1280 + 176] ^= 0x01;
+            recompute_outer_digests(&mut buf);
+            let err =
+                PublicationCodec::decode(&buf).expect_err("key_counts_digest tamper must fail");
+            assert!(matches!(err, PublicationError::DigestMismatch { section: "key_counts" }));
+        }
+        _ => unreachable!("unexpected case id"),
+    }
+}
+
+#[rstest]
+#[case::duplicate_manifest_key(0)]
+#[case::missing_account_entry(1)]
+#[case::account_key_mismatch(2)]
+fn duplicate_or_missing_manifest_key_is_rejected(#[case] case_id: usize) {
+    match case_id {
+        0 => {
+            // Duplicate key in Manifest64 table (copy key[0] onto key[1]).
+            let mut buf = read_fixture("G8-bootstrap.bin");
+            let k0 = buf[1920..1952].to_vec();
+            buf[1920 + 64..1920 + 96].copy_from_slice(&k0);
+            recompute_outer_digests(&mut buf);
+            let err = PublicationCodec::decode(&buf).expect_err("duplicate manifest key must fail");
+            assert!(matches!(err, PublicationError::DuplicateKey { .. }));
+        }
+        1 => {
+            // Missing one account relative to manifest in evidence preparation.
+            let mut ev = build_g8_bootstrap_evidence();
+            ev.accounts.pop();
+            let err = PublicationCodec::encode_from_evidence(&ev)
+                .expect_err("account map shorter than manifest must fail");
+            assert!(matches!(
+                err,
+                PublicationError::InvalidLength { section: "accounts", expected: 3, actual: 2 }
+            ));
+        }
+        2 => {
+            // Account[1].key does not match Manifest[1].key.
+            let mut buf = read_fixture("G8-bootstrap.bin");
+            buf[2112 + 256] ^= 0xff;
+            recompute_outer_digests(&mut buf);
+            let err = PublicationCodec::decode(&buf).expect_err("account key mismatch must fail");
+            assert!(matches!(err, PublicationError::KeyMismatch { section: "account", index: 1 }));
+        }
+        _ => unreachable!("unexpected case id"),
+    }
+}
+
+#[rstest]
+#[case::must_present_marked_absent(0)]
+#[case::committed_absent_without_tombstone_flag(1)]
+#[case::rpc_absent_with_nonzero_owner(2)]
+#[case::missing_clock_key(3)]
+#[case::clock_slot_mismatch(4)]
+fn unproven_absence_and_missing_clock_are_rejected(#[case] case_id: usize) {
+    match case_id {
+        0 => {
+            // Account[0] is MustPresent in manifest; mark it Absent via RPC.
+            let mut ev = build_g8_bootstrap_evidence();
+            ev.accounts[0] = OwnedAccountRecord {
+                record: AccountRecord {
+                    key: [0x01u8; 32],
+                    owner: [0u8; 32],
+                    lamports: 0,
+                    rent_epoch: 0,
+                    data_offset: 0,
+                    data_len: 0,
+                    last_write_slot: 0,
+                    last_write_bank_id: 0,
+                    write_version: 0,
+                    baseline_observed_slot: 98,
+                    baseline_observed_bank_id: 98,
+                    covered_observed_seq: 0,
+                    signature: [0u8; 64],
+                    data_sha256: EMPTY_DATA_SHA256,
+                    state: AccountState::Absent,
+                    source_kind: AccountSourceKind::FinalizedRpc,
+                    executable: false,
+                    flags: ACCOUNT_FLAG_BASELINE_PAIR,
+                },
+                data: Vec::new(),
+            };
+            let err = PublicationCodec::encode_from_evidence(&ev)
+                .expect_err("MustPresent account marked Absent must fail");
+            assert!(matches!(err, PublicationError::UnprovenAbsence { .. }));
+        }
+        1 => {
+            // CommittedStore Absent without raw_tombstone bit4.
+            let mut buf = read_fixture("G8-bootstrap.bin");
+            // Account[1] at 2112 + 256: make it CommittedStore, Absent, lamports=0, flags=3 (missing bit4).
+            let off = 2112 + 256;
+            buf[off + 120..off + 136].fill(0); // clear baseline pair
+            buf[off + 240] = AccountState::Absent.as_u8();
+            buf[off + 241] = AccountSourceKind::CommittedStore.as_u8();
+            buf[off + 243] = ACCOUNT_FLAG_LAST_WRITE_PAIR | ACCOUNT_FLAG_WRITE_VERSION;
+            recompute_outer_digests(&mut buf);
+            let err = PublicationCodec::decode(&buf)
+                .expect_err("CommittedStore Absent without tombstone flag must fail");
+            assert!(matches!(err, PublicationError::UnprovenAbsence { .. }));
+        }
+        2 => {
+            // FinalizedRpc Absent with non-zero owner.
+            let mut buf = read_fixture("G8-bootstrap.bin");
+            let off = 2112 + 256;
+            buf[off + 32] = 0x55;
+            recompute_outer_digests(&mut buf);
+            let err = PublicationCodec::decode(&buf)
+                .expect_err("FinalizedRpc Absent with non-zero owner must fail");
+            assert!(matches!(err, PublicationError::UnprovenAbsence { .. }));
+        }
+        3 => {
+            // Replace Clock key with a non-Clock key in evidence.
+            let mut ev = build_g8_bootstrap_evidence();
+            let non_clock = [0x99u8; 32];
+            ev.manifest[2].key = non_clock;
+            ev.accounts[2].record.key = non_clock;
+            ev.key_counts[2].key = non_clock;
+            let err = PublicationCodec::encode_from_evidence(&ev)
+                .expect_err("publication without Clock sysvar must fail");
+            assert!(matches!(err, PublicationError::MissingOrInvalidClock { .. }));
+        }
+        4 => {
+            // Clock data encodes slot 99 while bank.slot is 100.
+            let mut ev = build_g8_bootstrap_evidence();
+            let wrong_clock_data = make_clock_raw(99);
+            ev.accounts[2].data = wrong_clock_data;
+            let err = PublicationCodec::encode_from_evidence(&ev)
+                .expect_err("Clock.slot != Bank.slot must fail");
+            assert!(matches!(err, PublicationError::MissingOrInvalidClock { .. }));
+        }
+        _ => unreachable!("unexpected case id"),
+    }
+}

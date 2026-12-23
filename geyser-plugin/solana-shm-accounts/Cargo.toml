@@ -1,13 +1,16 @@
+[workspace]
+
 [package]
 name = "solana-shm-accounts"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 
 [dependencies]
 memmap2 = "0.9"
 crossbeam-utils = "0.8"
 thiserror = "1.0"
 libc = "0.2"
+sha2 = "0.10"
 
 [dev-dependencies]
 rstest = "0.18"
