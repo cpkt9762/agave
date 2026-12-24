@@ -12,14 +12,16 @@ use crate::publication::control::{
 };
 use crate::publication::error::{Invalidation, PublicationError, SnapshotError};
 use crate::publication::identity::{
-    AbsenceEvidence, BankRecord, CompletionRecord, CoverageRecord, FreshnessReceipt, FrozenClock,
-    ManifestEntry, PublicationIdentity, PublicationRecord, SourceRecord,
+    AbsenceEvidence, BankRecord, CompletionRecord, ControlReceipt, CoverageRecord,
+    FreshnessReceipt, FrozenClock, ManifestEntry, PublicationIdentity, PublicationRecord,
+    SourceRecord,
 };
 use crate::publication::layout::{
     ACCOUNT_FLAG_BASELINE_PAIR, ACCOUNT_FLAG_LAST_WRITE_PAIR, ACCOUNT_FLAG_RAW_TOMBSTONE,
     ACCOUNT_FLAG_SIGNATURE, ACCOUNT_FLAG_WRITE_VERSION, AccountSourceKind, AccountState,
     ControlState, DEFAULT_COPY_TIMEOUT_NS, DEFAULT_HEARTBEAT_TIMEOUT_NS, DEFAULT_PIN_TIMEOUT_NS,
     DEFAULT_READER_MAX_SNAPSHOT_BYTES, DEFAULT_READER_MAX_SNAPSHOTS, Limits, MANIFEST_ROLES_MASK,
+    SourceClass, is_per_slot_sysvar_key,
 };
 
 /// Validated, strictly sorted manifest used by readers to verify coverage identity.
@@ -107,6 +109,26 @@ pub enum FrozenAccountRef<'a> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+struct StoredFrozenAccountEntry {
+    source_class: SourceClass,
+    account: StoredFrozenAccount,
+}
+
+impl StoredFrozenAccountEntry {
+    fn key(&self) -> &[u8; 32] {
+        self.account.key()
+    }
+
+    fn covered_observed_seq(&self) -> u64 {
+        self.account.covered_observed_seq()
+    }
+
+    fn as_ref(&self) -> FrozenAccountRef<'_> {
+        self.account.as_ref()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum StoredFrozenAccount {
     Present(FrozenAccount),
     Absent(AbsenceEvidence),
@@ -149,6 +171,43 @@ pub struct SourceHealthHandle {
 }
 
 impl SourceHealthHandle {
+    fn check_control(
+        &self,
+        snapshot: &FrozenExecutionSnapshot,
+    ) -> Result<ControlReceipt, SnapshotError> {
+        if self.control.source_uuid() != self.expected_source_uuid
+            || self.control.os_boot_id() != self.expected_os_boot_id
+        {
+            return Err(SnapshotError::SourceChanged);
+        }
+        if self.control.manifest_digest() != self.expected_manifest_digest {
+            return Err(SnapshotError::CoverageChanged);
+        }
+        self.control.verify_path_inode().map_err(|_| SnapshotError::SourceUnhealthy {
+            reason: "control file inode or length changed",
+        })?;
+
+        // Check control revocation first so a clean writer invalidation preserves its exact
+        // `Revoked { reason, revocation_epoch }` error before socket-close detection, then
+        // immediately probe real socket peer liveness (P1-09).
+        let ctrl = self.control.read_snapshot();
+        let now_ns = monotonic_now_ns().map_err(|_| SnapshotError::SourceUnhealthy {
+            reason: "failed to read CLOCK_MONOTONIC",
+        })?;
+        self.validate_control_snapshot(snapshot, &ctrl, now_ns)?;
+        if !self.peer_probe.poll_alive() {
+            return Err(SnapshotError::SourceChanged);
+        }
+
+        Ok(ControlReceipt {
+            identity: snapshot.identity,
+            checked_at_mono_ns: now_ns,
+            heartbeat_mono_ns: ctrl.heartbeat_mono_ns,
+            revocation_epoch: ctrl.revocation_epoch,
+            ingress_high_seq: ctrl.ingress_high_seq,
+        })
+    }
+
     fn check_freshness(
         &self,
         snapshot: &FrozenExecutionSnapshot,
@@ -168,38 +227,31 @@ impl SourceHealthHandle {
         keys: &[[u8; 32]],
         #[cfg(any(test, feature = "test-util"))] mut after_key_scan: Option<&mut dyn FnMut(usize)>,
     ) -> Result<FreshnessReceipt, SnapshotError> {
-        if self.control.source_uuid() != self.expected_source_uuid
-            || self.control.os_boot_id() != self.expected_os_boot_id
-        {
-            return Err(SnapshotError::SourceChanged);
-        }
-        if self.control.manifest_digest() != self.expected_manifest_digest {
-            return Err(SnapshotError::CoverageChanged);
-        }
-        self.control.verify_path_inode().map_err(|_| SnapshotError::SourceUnhealthy {
-            reason: "control file inode or length changed",
-        })?;
+        let _ = self.check_control(snapshot)?;
 
-        // Check control revocation first so a clean writer invalidation preserves its exact
-        // `Revoked { reason, revocation_epoch }` error before socket-close detection, then
-        // immediately probe real socket peer liveness (P1-09).
-        let initial_ctrl = self.control.read_snapshot();
-        let initial_now = monotonic_now_ns().map_err(|_| SnapshotError::SourceUnhealthy {
-            reason: "failed to read CLOCK_MONOTONIC",
-        })?;
-        self.validate_control_snapshot(snapshot, &initial_ctrl, initial_now)?;
-        if !self.peer_probe.poll_alive() {
-            return Err(SnapshotError::SourceChanged);
-        }
-
-        // Validate every requested key belongs to this snapshot's manifest before checking watermarks.
+        // Validate every requested key belongs to this snapshot's manifest before checking
+        // watermarks. The four per-slot sysvars are exempt ONLY when registered under
+        // `SourceClass::ProgramAndRuntime`; any other source class is a typed error, never a
+        // silent skip.
         let mut expected_seqs = Vec::with_capacity(keys.len());
+        let mut exempt_sysvar_keys: usize = 0;
         for key in keys {
             let idx = snapshot
                 .accounts
                 .binary_search_by_key(key, |entry| *entry.key())
                 .map_err(|_| SnapshotError::OutsideManifest { key: *key })?;
-            expected_seqs.push((*key, snapshot.accounts[idx].covered_observed_seq()));
+            let entry = &snapshot.accounts[idx];
+            if is_per_slot_sysvar_key(key) {
+                if entry.source_class != SourceClass::ProgramAndRuntime {
+                    return Err(SnapshotError::InvalidSysvarSourceClass {
+                        key: *key,
+                        actual: entry.source_class,
+                    });
+                }
+                exempt_sysvar_keys = exempt_sysvar_keys.saturating_add(1);
+                continue;
+            }
+            expected_seqs.push((*key, entry.covered_observed_seq()));
         }
 
         // Spec §2.3.5 / P1-01: check control + keys, then re-read ingress_high_seq/revocation;
@@ -249,7 +301,8 @@ impl SourceHealthHandle {
                     heartbeat_mono_ns: after.heartbeat_mono_ns,
                     revocation_epoch: after.revocation_epoch,
                     ingress_high_seq: after.ingress_high_seq,
-                    checked_keys: keys.len(),
+                    checked_keys: expected_seqs.len(),
+                    exempt_sysvar_keys,
                 });
             }
         }
@@ -305,7 +358,7 @@ pub struct FrozenExecutionSnapshot {
     bank: BankRecord,
     completion: CompletionRecord,
     clock: FrozenClock,
-    accounts: Vec<StoredFrozenAccount>,
+    accounts: Vec<StoredFrozenAccountEntry>,
     copied_at_mono_ns: u64,
     file_len: u64,
     health: Option<Arc<SourceHealthHandle>>,
@@ -326,20 +379,24 @@ impl FrozenExecutionSnapshot {
             completion,
             clock,
             file_len,
+            manifest,
             owned_accounts,
         ) = page.into_snapshot_parts();
 
-        let accounts = owned_accounts
+        debug_assert_eq!(manifest.len(), owned_accounts.len());
+        let accounts = manifest
             .into_iter()
-            .map(|owned| {
+            .zip(owned_accounts)
+            .map(|(man_entry, owned)| {
                 let r = owned.record;
+                debug_assert_eq!(man_entry.key, r.key);
                 let has_lw = (r.flags & ACCOUNT_FLAG_LAST_WRITE_PAIR) != 0;
                 let has_wv = (r.flags & ACCOUNT_FLAG_WRITE_VERSION) != 0;
                 let has_sig = (r.flags & ACCOUNT_FLAG_SIGNATURE) != 0;
                 let has_bl = (r.flags & ACCOUNT_FLAG_BASELINE_PAIR) != 0;
                 let is_tombstone = (r.flags & ACCOUNT_FLAG_RAW_TOMBSTONE) != 0;
 
-                match r.state {
+                let account = match r.state {
                     AccountState::Present => StoredFrozenAccount::Present(FrozenAccount {
                         key: r.key,
                         owner: r.owner,
@@ -374,7 +431,8 @@ impl FrozenExecutionSnapshot {
                         covered_observed_seq: r.covered_observed_seq,
                         signature: has_sig.then_some(r.signature),
                     }),
-                }
+                };
+                StoredFrozenAccountEntry { source_class: man_entry.source_class, account }
             })
             .collect();
 
@@ -414,7 +472,22 @@ impl FrozenExecutionSnapshot {
         &self.identity
     }
 
+    /// Checks live source identity, control region inode, Ready state, coverage epoch,
+    /// revocation epoch, heartbeat, snapshot age, and socket peer health without comparing
+    /// per-key watermarks.
+    pub fn check_control(&self) -> Result<ControlReceipt, SnapshotError> {
+        let Some(ref health) = self.health else {
+            return Err(SnapshotError::MissingHealthHandle);
+        };
+        health.check_control(self)
+    }
+
     /// Checks live source health, revocation epoch, heartbeat, age, and per-key callback watermarks.
+    ///
+    /// The four per-slot sysvars ([`crate::publication::layout::PER_SLOT_SYSVAR_KEYS`]) are
+    /// skipped ONLY when registered under [`SourceClass::ProgramAndRuntime`]; registering one of
+    /// them under any other source class fails closed with
+    /// [`SnapshotError::InvalidSysvarSourceClass`].
     pub fn check_freshness(&self, keys: &[[u8; 32]]) -> Result<FreshnessReceipt, SnapshotError> {
         let Some(ref health) = self.health else {
             return Err(SnapshotError::MissingHealthHandle);
@@ -813,10 +886,9 @@ impl PublicationClient {
                 Some(Arc::clone(&self.health)),
             ));
 
-            // Re-verify control state, revocation, heartbeat, real socket health (P1-09),
-            // and per-key watermarks.
-            let all_keys: Vec<[u8; 32]> = expected.entries().iter().map(|m| m.key).collect();
-            if let Err(err) = snapshot.check_freshness(&all_keys).map_err(map_snapshot_err) {
+            // Re-verify control state, source/epoch/revocation, heartbeat, age, and real socket
+            // health (P1-09) without comparing per-key watermarks (LS-B U4-F).
+            if let Err(err) = snapshot.check_control().map_err(map_snapshot_err) {
                 self.release_pin_best_effort(pin_ack.pin_id);
                 return Err(err);
             }
@@ -1015,6 +1087,12 @@ fn map_snapshot_err(err: SnapshotError) -> PublicationError {
         SnapshotError::MissingHealthHandle => {
             PublicationError::SourceUnhealthy { reason: "missing health handle" }
         }
+        SnapshotError::InvalidSysvarSourceClass { key, .. } => {
+            PublicationError::InvalidAccountRecord {
+                key,
+                reason: "per-slot sysvar key must use SourceClass::ProgramAndRuntime",
+            }
+        }
     }
 }
 
@@ -1029,12 +1107,14 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
+    use rstest::rstest;
+
     use crate::publication::codec::{
         CompletionFacts, PublicationInputs, VerifiedCompletion, VerifiedPublication,
         compute_account_events_digest, compute_delta_digest, compute_key_counts_digest,
     };
     use crate::publication::control::{current_euid, monotonic_now_ns};
-    use crate::publication::error::{PublicationError, SnapshotError};
+    use crate::publication::error::{Invalidation, PublicationError, SnapshotError};
     use crate::publication::identity::{
         AccountRecord, BankRecord, BaselineBatchRecord, CompletionRecord, EMPTY_DATA_SHA256,
         KeyCountRecord, ManifestEntry, OwnedAccountRecord, OwnedBaselineBatch, PathProof,
@@ -1046,11 +1126,12 @@ mod tests {
         AccountSourceKind, AccountState, BANK_FLAG_PARENT_ID_PRESENT, CLOCK_SYSVAR_KEY,
         COMPLETION_CHECKS_FULL, COMPLETION_FLAG_HAS_ACCOUNT_CALLBACKS,
         COVERAGE_FLAG_FULL_MANIFEST_PRE_DROP, CompletionKind, ControlState, FORMAT_MAJOR,
-        FORMAT_MINOR, Limits, PresencePolicy, SOURCE_FLAG_RUNTIME_PROFILE_PRESENT, SYSVAR_OWNER,
-        SourceClass,
+        FORMAT_MINOR, Limits, PER_SLOT_SYSVAR_KEYS, PresencePolicy, RECENT_BLOCKHASHES_SYSVAR_KEY,
+        SLOT_HASHES_SYSVAR_KEY, SLOT_HISTORY_SYSVAR_KEY, SOURCE_FLAG_RUNTIME_PROFILE_PRESENT,
+        SYSVAR_OWNER, SourceClass, is_per_slot_sysvar_key,
     };
     use crate::publication::reader::{
-        AcquireHooks, LsManifest, PublicationClient, PublicationClientConfig,
+        AcquireHooks, FrozenAccountRef, LsManifest, PublicationClient, PublicationClientConfig,
     };
     use crate::publication::writer::{PublicationWriter, PublicationWriterConfig};
 
@@ -1182,7 +1263,7 @@ mod tests {
                 roles: 8192,
                 max_data_len: 40,
                 presence_policy: PresencePolicy::MustPresent,
-                source_class: SourceClass::AmmState,
+                source_class: SourceClass::ProgramAndRuntime,
             },
         ];
         let g1_data = vec![0x00u8, 0x01, 0xfe];
@@ -1789,24 +1870,534 @@ mod tests {
         assert_eq!(byte_limit_errs, 1, "3rd acquire must fail with bytes ResourceLimit");
 
         // Verify failure mid-acquire refunds both count and bytes reservations cleanly.
+        // Acquire is control-only (LS-B U4-F), so trigger mid-acquire control revocation.
         oks.clear();
-        let mut stale_hook_ran = false;
+        let mut revoke_hook_ran = false;
         let mut on_after_copy = |_gen_id: u64| {
-            stale_hook_ran = true;
-            writer
-                .update_watermark(&[0x01u8; 32], 9_999, 101)
-                .expect("force SnapshotStale mid-acquire");
+            revoke_hook_ran = true;
+            writer.invalidate(Invalidation::DeadFork).expect("force Revoked mid-acquire");
         };
         let mut hooks =
             AcquireHooks { after_copy: Some(&mut on_after_copy), ..AcquireHooks::default() };
         let err = client
             .acquire_latest_with_hooks(&manifest, &mut hooks)
-            .expect_err("mid-acquire stale watermark must fail");
-        assert!(stale_hook_ran);
-        assert!(matches!(err, PublicationError::SnapshotStale { .. }));
+            .expect_err("mid-acquire control revocation must fail");
+        assert!(revoke_hook_ran);
+        assert!(matches!(err, PublicationError::Revoked { reason: Invalidation::DeadFork, .. }));
 
         let guard = client.retained_views.lock().expect("lock retained_views");
         assert_eq!(guard.reserved_count, 0, "failed acquire must refund reserved_count");
         assert_eq!(guard.reserved_bytes, 0, "failed acquire must refund reserved_bytes");
+    }
+
+    fn decode_base58_32(input: &str) -> [u8; 32] {
+        const ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+        let mut out = [0u8; 32];
+        for &byte in input.as_bytes() {
+            let val = ALPHABET.iter().position(|&c| c == byte).expect("valid base58 char") as u32;
+            let mut carry = val;
+            for slot in out.iter_mut().rev() {
+                let acc = u32::from(*slot) * 58 + carry;
+                *slot = (acc & 0xff) as u8;
+                carry = acc >> 8;
+            }
+            assert_eq!(carry, 0, "base58 value overflowed 32 bytes for {input}");
+        }
+        let leading_ones = input.bytes().take_while(|&b| b == b'1').count();
+        for &b in out.iter().take(leading_ones) {
+            assert_eq!(b, 0, "leading zero mismatch for {input}");
+        }
+        out
+    }
+
+    fn make_all_sysvar_inputs(
+        limits: Limits,
+        override_sysvar_class: Option<([u8; 32], SourceClass)>,
+    ) -> PublicationInputs {
+        let g1_key = [0x01u8; 32];
+        let g2_key = [0x04u8; 32];
+        let source = SourceRecord {
+            major: FORMAT_MAJOR,
+            minor: FORMAT_MINOR,
+            flags: SOURCE_FLAG_RUNTIME_PROFILE_PRESENT,
+            source_uuid: [0x17u8; 16],
+            os_boot_id: [0x18u8; 16],
+            genesis_hash: [0x19u8; 32],
+            validator_identity: [0x1au8; 32],
+            validator_git: [0x1bu8; 20],
+            plugin_git: [0x1cu8; 20],
+            build_manifest_hash: [0x1du8; 32],
+            runtime_profile_hash: [0x1eu8; 32],
+            deployment_binding_hash: [0x1fu8; 32],
+            source_start_mono_ns: 1,
+        };
+        let class_for = |key: [u8; 32]| match override_sysvar_class {
+            Some((k, c)) if k == key => c,
+            _ => SourceClass::ProgramAndRuntime,
+        };
+
+        let mut manifest = vec![
+            ManifestEntry {
+                key: g1_key,
+                roles: 1,
+                max_data_len: 16,
+                presence_policy: PresencePolicy::MustPresent,
+                source_class: SourceClass::AmmState,
+            },
+            ManifestEntry {
+                key: g2_key,
+                roles: 1,
+                max_data_len: 16,
+                presence_policy: PresencePolicy::MustPresent,
+                source_class: SourceClass::AmmState,
+            },
+            ManifestEntry {
+                key: CLOCK_SYSVAR_KEY,
+                roles: 8192,
+                max_data_len: 40,
+                presence_policy: PresencePolicy::MustPresent,
+                source_class: class_for(CLOCK_SYSVAR_KEY),
+            },
+            ManifestEntry {
+                key: SLOT_HASHES_SYSVAR_KEY,
+                roles: 8192,
+                max_data_len: 64,
+                presence_policy: PresencePolicy::MustPresent,
+                source_class: class_for(SLOT_HASHES_SYSVAR_KEY),
+            },
+            ManifestEntry {
+                key: SLOT_HISTORY_SYSVAR_KEY,
+                roles: 8192,
+                max_data_len: 64,
+                presence_policy: PresencePolicy::MustPresent,
+                source_class: class_for(SLOT_HISTORY_SYSVAR_KEY),
+            },
+            ManifestEntry {
+                key: RECENT_BLOCKHASHES_SYSVAR_KEY,
+                roles: 8192,
+                max_data_len: 64,
+                presence_policy: PresencePolicy::MustPresent,
+                source_class: class_for(RECENT_BLOCKHASHES_SYSVAR_KEY),
+            },
+        ];
+        manifest.sort_by_key(|m| m.key);
+
+        let make_present_acc =
+            |key: [u8; 32], owner: [u8; 32], data: Vec<u8>, seq: u64| OwnedAccountRecord {
+                record: AccountRecord {
+                    key,
+                    owner,
+                    lamports: 42,
+                    rent_epoch: 0,
+                    data_offset: 0,
+                    data_len: data.len() as u64,
+                    last_write_slot: 99,
+                    last_write_bank_id: 99,
+                    write_version: 11,
+                    baseline_observed_slot: 0,
+                    baseline_observed_bank_id: 0,
+                    covered_observed_seq: seq,
+                    signature: [0u8; 64],
+                    data_sha256: raw_sha256(&data),
+                    state: AccountState::Present,
+                    source_kind: AccountSourceKind::CommittedStore,
+                    executable: false,
+                    flags: ACCOUNT_FLAG_LAST_WRITE_PAIR | ACCOUNT_FLAG_WRITE_VERSION,
+                },
+                data,
+            };
+
+        let clock_100 = make_clock_acc(100);
+        let mut accounts = vec![
+            make_present_acc(g1_key, [0x02u8; 32], vec![1, 2, 3], 990),
+            make_present_acc(g2_key, [0x02u8; 32], vec![4, 5, 6], 991),
+            clock_100.clone(),
+            make_present_acc(SLOT_HASHES_SYSVAR_KEY, SYSVAR_OWNER, vec![0xaa; 8], 992),
+            make_present_acc(SLOT_HISTORY_SYSVAR_KEY, SYSVAR_OWNER, vec![0xbb; 8], 993),
+            make_present_acc(RECENT_BLOCKHASHES_SYSVAR_KEY, SYSVAR_OWNER, vec![0xcc; 8], 994),
+        ];
+        accounts.sort_by_key(|a| a.record.key);
+
+        let bank_100 = make_bank(100);
+        let kc_100: Vec<KeyCountRecord> = manifest
+            .iter()
+            .map(|m| {
+                if m.key == CLOCK_SYSVAR_KEY {
+                    KeyCountRecord {
+                        key: m.key,
+                        admitted: 1,
+                        retained: 1,
+                        last_ingress_seq: 1002,
+                        selected_write_version: 100,
+                    }
+                } else {
+                    KeyCountRecord {
+                        key: m.key,
+                        admitted: 0,
+                        retained: 0,
+                        last_ingress_seq: 0,
+                        selected_write_version: 0,
+                    }
+                }
+            })
+            .collect();
+        let delta_100 = vec![clock_100.clone()];
+        let events_100 = compute_account_events_digest(&[(1002, 1_002_000, clock_100)])
+            .expect("events_100 digest");
+        let delta_100_digest = compute_delta_digest(&delta_100).expect("delta_100 digest");
+        let tx_empty = hash_transactions(&[]).expect("empty tx digest");
+        let ent_empty = hash_entries(&[]).expect("empty entries digest");
+        let comp_100 = CompletionRecord {
+            kind: CompletionKind::DeltaProof,
+            checks: COMPLETION_CHECKS_FULL,
+            account_fence_seq: 1003,
+            admitted_account_callbacks: 1,
+            retained_account_callbacks: 1,
+            signed_callbacks: 0,
+            null_callbacks: 1,
+            expected_transactions: 0,
+            observed_transactions: 0,
+            expected_entries: 0,
+            observed_entries: 0,
+            first_account_seq: 1002,
+            last_account_seq: 1002,
+            distinct_changed_keys: 1,
+            duplicate_account_callbacks: 0,
+            parent_publication_id: [0u8; 32],
+            baseline_root_digest: [0u8; 32],
+            key_counts_digest: compute_key_counts_digest(&kc_100).expect("kc_100 digest"),
+            account_events_digest: events_100,
+            transactions_digest: tx_empty,
+            entries_digest: ent_empty,
+            delta_digest: delta_100_digest,
+            blockmeta_digest: hash_blockmeta(&bank_100, 0, 0),
+            processed_digest: hash_processed(&bank_100),
+            footer_digest: [0u8; 32],
+            normalization_path_digest: [0u8; 32],
+            first_account_mono_ns: 1_002_000,
+            last_account_mono_ns: 1_002_000,
+            seal_mono_ns: 1_004_001,
+            error_code: 0,
+            flags: COMPLETION_FLAG_HAS_ACCOUNT_CALLBACKS,
+        };
+
+        let req = b"{}".to_vec();
+        let resp = b"{}".to_vec();
+        let baselines = vec![OwnedBaselineBatch {
+            record: BaselineBatchRecord {
+                batch_id: 0,
+                context_slot: 99,
+                resolved_bank_id: 99,
+                first_key_index: 0,
+                key_count: manifest.len() as u32,
+                request_offset: 0,
+                request_len: req.len() as u64,
+                response_offset: 0,
+                response_len: resp.len() as u64,
+                request_sha256: raw_sha256(&req),
+                response_sha256: raw_sha256(&resp),
+            },
+            raw_request: req,
+            raw_response: resp,
+        }];
+
+        let facts = CompletionFacts {
+            kind: CompletionKind::BootstrapRoot,
+            account_fence_seq: 1003,
+            signed_callbacks: 0,
+            null_callbacks: 1,
+            expected_transactions: 0,
+            observed_transactions: 0,
+            expected_entries: 0,
+            observed_entries: 0,
+            first_account_seq: 1002,
+            last_account_seq: 1002,
+            duplicate_account_callbacks: 0,
+            parent_publication_id: [0u8; 32],
+            account_events_digest: events_100,
+            transactions_digest: tx_empty,
+            entries_digest: ent_empty,
+            first_account_mono_ns: 1_002_000,
+            last_account_mono_ns: 1_002_000,
+            seal_mono_ns: 1_004_001,
+        };
+        let verified_completion =
+            VerifiedCompletion::verify(&facts, &bank_100, &manifest, &kc_100, &delta_100, &limits)
+                .expect("verify all-sysvar bootstrap completion");
+
+        PublicationInputs {
+            generation: 1,
+            source,
+            coverage_epoch: 1,
+            activation_slot_exclusive: 97,
+            activation_seq: 1,
+            registration_request_id: 1,
+            coverage_flags: COVERAGE_FLAG_FULL_MANIFEST_PRE_DROP,
+            anchor_slot: 100,
+            anchor_bank_id: 100,
+            anchor_last_blockhash: [0x64u8; 32],
+            limits,
+            bank: bank_100,
+            completion: verified_completion,
+            manifest,
+            accounts,
+            key_counts: kc_100.clone(),
+            baselines,
+            path_proof: Some(PathProof {
+                nodes: vec![PathProofNode {
+                    bank: bank_100,
+                    completion: comp_100,
+                    key_counts: kc_100,
+                    delta_accounts: delta_100,
+                }],
+            }),
+            published_mono_ns: 1_004_002,
+            publish_ingress_high_seq: 1004,
+            revocation_epoch: 1,
+        }
+    }
+
+    fn setup_writer_and_client(
+        tag: &str,
+        ev: PublicationInputs,
+    ) -> (ReaderSandbox, PublicationWriter, PublicationClient, LsManifest) {
+        let sandbox = ReaderSandbox::new(tag);
+        let socket_path = sandbox.path().join("c.sock");
+        let writer = PublicationWriter::create(PublicationWriterConfig {
+            data_root: sandbox.path().join("d"),
+            socket_path: socket_path.clone(),
+            source: ev.source,
+            limits: ev.limits,
+            coverage_epoch: ev.coverage_epoch,
+            manifest: ev.manifest.clone(),
+            consumer_uid: current_euid(),
+            initial_heartbeat_mono_ns: monotonic_now_ns().expect("monotonic clock"),
+        })
+        .expect("create writer");
+        sync_watermarks(&writer, &ev);
+        let manifest = LsManifest::new(ev.manifest.clone(), &ev.limits).expect("manifest");
+        let source = ev.source;
+        let epoch = ev.coverage_epoch;
+        let prep = prepare_inputs(ev);
+        writer.publish(prep).expect("publish gen 1");
+        let client = PublicationClient::connect(PublicationClientConfig::with_defaults(
+            writer.coverage_dir().to_path_buf(),
+            socket_path,
+            source.source_uuid,
+            source.os_boot_id,
+            epoch,
+        ))
+        .expect("connect reader");
+        (sandbox, writer, client, manifest)
+    }
+
+    #[rstest]
+    fn sysvar_constants_decode_from_plugin_strings() {
+        // Exact base58 literals copied from plugin `MUST_HAVE_SYSVAR_ACCOUNTS` in
+        // `yellowstone-grpc-geyser/src/block_reconstruction_v2.rs:35-40`.
+        let expected: [(&str, [u8; 32]); 4] = [
+            ("SysvarC1ock11111111111111111111111111111111", CLOCK_SYSVAR_KEY),
+            ("SysvarS1otHashes111111111111111111111111111", SLOT_HASHES_SYSVAR_KEY),
+            ("SysvarS1otHistory11111111111111111111111111", SLOT_HISTORY_SYSVAR_KEY),
+            ("SysvarRecentB1ockHashes11111111111111111111", RECENT_BLOCKHASHES_SYSVAR_KEY),
+        ];
+        for (idx, (b58, constant)) in expected.iter().enumerate() {
+            let decoded = decode_base58_32(b58);
+            assert_eq!(decoded, *constant, "sysvar constant mismatch for {b58}");
+            assert_eq!(PER_SLOT_SYSVAR_KEYS[idx], decoded);
+            assert!(is_per_slot_sysvar_key(&decoded));
+        }
+        assert!(!is_per_slot_sysvar_key(&[0x01u8; 32]));
+        assert!(!is_per_slot_sysvar_key(&SYSVAR_OWNER));
+    }
+
+    #[rstest]
+    fn acquire_succeeds_when_an_unrelated_manifest_key_moved() {
+        let ev = make_all_sysvar_inputs(Limits::hard_limits(), None);
+        let (_sandbox, writer, client, manifest) = setup_writer_and_client("u4facq", ev);
+
+        // Advance watermarks on an unrelated manifest pool key and Clock BEFORE acquire_latest.
+        writer.update_watermark(&[0x04u8; 32], 5_001, 101).expect("move unrelated pool key");
+        writer.update_watermark(&CLOCK_SYSVAR_KEY, 5_002, 101).expect("move Clock");
+
+        // Acquire must succeed (control + structure + digests only) without per-key staleness rejection.
+        let snap = client
+            .acquire_latest(&manifest)
+            .expect("acquire_latest must succeed when unrelated manifest keys moved");
+        assert_eq!(snap.identity().generation, 1);
+        assert_eq!(snap.bank().slot, 100);
+        let ctrl_receipt = snap.check_control().expect("control-only check must pass");
+        assert_eq!(ctrl_receipt.identity, *snap.identity());
+        assert_eq!(ctrl_receipt.ingress_high_seq, 5_002);
+
+        // Critical unmoved pool key + Clock remain fresh, whereas the moved unrelated key is stale.
+        let fresh = snap
+            .check_freshness(&[[0x01u8; 32], CLOCK_SYSVAR_KEY])
+            .expect("unmoved critical key + exempt Clock must stay fresh");
+        assert_eq!(fresh.checked_keys, 1);
+        assert_eq!(fresh.exempt_sysvar_keys, 1);
+
+        let stale = snap
+            .check_freshness(&[[0x04u8; 32]])
+            .expect_err("moved key must still fail check_freshness");
+        assert_eq!(
+            stale,
+            SnapshotError::SnapshotStale {
+                key: [0x04u8; 32],
+                expected_seq: 991,
+                observed_seq: 5_001,
+            }
+        );
+    }
+
+    #[rstest]
+    #[case::clock(CLOCK_SYSVAR_KEY)]
+    #[case::slot_hashes(SLOT_HASHES_SYSVAR_KEY)]
+    #[case::slot_history(SLOT_HISTORY_SYSVAR_KEY)]
+    #[case::recent_blockhashes(RECENT_BLOCKHASHES_SYSVAR_KEY)]
+    fn check_freshness_ignores_per_slot_sysvar_moves(#[case] sysvar_key: [u8; 32]) {
+        let ev = make_all_sysvar_inputs(Limits::hard_limits(), None);
+        let (_sandbox, writer, client, manifest) = setup_writer_and_client("u4fsys", ev);
+        let snap = client.acquire_latest(&manifest).expect("acquire gen 1");
+
+        writer.update_watermark(&sysvar_key, 9_001, 101).expect("advance sysvar watermark");
+
+        let receipt = snap
+            .check_freshness(&[[0x01u8; 32], sysvar_key])
+            .expect("moving an exempt ProgramAndRuntime per-slot sysvar must not stale snapshot");
+        assert_eq!(receipt.checked_keys, 1);
+        assert_eq!(receipt.exempt_sysvar_keys, 1);
+        assert_eq!(receipt.ingress_high_seq, 9_001);
+    }
+
+    #[rstest]
+    fn check_freshness_still_rejects_a_moved_critical_pool_key() {
+        let ev = make_all_sysvar_inputs(Limits::hard_limits(), None);
+        let (_sandbox, writer, client, manifest) = setup_writer_and_client("u4fcrit", ev);
+        let snap = client.acquire_latest(&manifest).expect("acquire gen 1");
+
+        // Move both Clock and a critical pool key.
+        writer.update_watermark(&CLOCK_SYSVAR_KEY, 8_001, 101).expect("advance Clock");
+        writer.update_watermark(&[0x01u8; 32], 8_002, 101).expect("advance critical pool key");
+
+        let err = snap
+            .check_freshness(&[[0x01u8; 32], CLOCK_SYSVAR_KEY])
+            .expect_err("moved critical pool key must still be rejected");
+        assert_eq!(
+            err,
+            SnapshotError::SnapshotStale {
+                key: [0x01u8; 32],
+                expected_seq: 990,
+                observed_seq: 8_002,
+            }
+        );
+    }
+
+    #[rstest]
+    #[case::clock_amm(CLOCK_SYSVAR_KEY, SourceClass::AmmState)]
+    #[case::slot_hashes_wallet(SLOT_HASHES_SYSVAR_KEY, SourceClass::WalletAndNonce)]
+    #[case::slot_history_external(SLOT_HISTORY_SYSVAR_KEY, SourceClass::ExternalDependency)]
+    #[case::recent_blockhashes_amm(RECENT_BLOCKHASHES_SYSVAR_KEY, SourceClass::AmmState)]
+    fn sysvar_key_with_wrong_source_class_is_rejected_not_skipped(
+        #[case] sysvar_key: [u8; 32],
+        #[case] wrong_class: SourceClass,
+    ) {
+        let ev = make_all_sysvar_inputs(Limits::hard_limits(), Some((sysvar_key, wrong_class)));
+        let (_sandbox, writer, client, manifest) = setup_writer_and_client("u4fcls", ev);
+        let snap = client.acquire_latest(&manifest).expect("acquire gen 1");
+
+        // Rejects even before any watermark move (never silently skips).
+        let err_unmoved = snap
+            .check_freshness(&[[0x01u8; 32], sysvar_key])
+            .expect_err("sysvar with non-ProgramAndRuntime class must return typed error");
+        assert_eq!(
+            err_unmoved,
+            SnapshotError::InvalidSysvarSourceClass { key: sysvar_key, actual: wrong_class }
+        );
+
+        // Still returns the typed class error after a watermark move.
+        writer.update_watermark(&sysvar_key, 9_500, 101).expect("move sysvar watermark");
+        let err_moved = snap
+            .check_freshness(&[sysvar_key])
+            .expect_err("moved sysvar with wrong class must still return typed class error");
+        assert_eq!(
+            err_moved,
+            SnapshotError::InvalidSysvarSourceClass { key: sysvar_key, actual: wrong_class }
+        );
+    }
+
+    #[rstest]
+    fn freshness_receipt_counts_exempt_sysvars() {
+        let ev = make_all_sysvar_inputs(Limits::hard_limits(), None);
+        let (_sandbox, writer, client, manifest) = setup_writer_and_client("u4fcnt", ev);
+        let snap = client.acquire_latest(&manifest).expect("acquire gen 1");
+
+        // Advance all four per-slot sysvars to prove exemption works across all four at once.
+        for (i, sysvar_key) in PER_SLOT_SYSVAR_KEYS.iter().enumerate() {
+            writer
+                .update_watermark(sysvar_key, 7_000 + i as u64, 101)
+                .expect("advance per-slot sysvar");
+        }
+
+        let r0 = snap.check_freshness(&[[0x01u8; 32]]).expect("0 exempt sysvars");
+        assert_eq!(r0.checked_keys, 1);
+        assert_eq!(r0.exempt_sysvar_keys, 0);
+
+        let r1 = snap.check_freshness(&[[0x01u8; 32], CLOCK_SYSVAR_KEY]).expect("1 exempt sysvar");
+        assert_eq!(r1.checked_keys, 1);
+        assert_eq!(r1.exempt_sysvar_keys, 1);
+
+        let r4 = snap
+            .check_freshness(&[
+                [0x01u8; 32],
+                [0x04u8; 32],
+                CLOCK_SYSVAR_KEY,
+                SLOT_HASHES_SYSVAR_KEY,
+                SLOT_HISTORY_SYSVAR_KEY,
+                RECENT_BLOCKHASHES_SYSVAR_KEY,
+            ])
+            .expect("4 exempt sysvars");
+        assert_eq!(r4.checked_keys, 2);
+        assert_eq!(r4.exempt_sysvar_keys, 4);
+
+        let r_only_sysvars = snap
+            .check_freshness(&[CLOCK_SYSVAR_KEY, SLOT_HASHES_SYSVAR_KEY])
+            .expect("only exempt sysvars");
+        assert_eq!(r_only_sysvars.checked_keys, 0);
+        assert_eq!(r_only_sysvars.exempt_sysvar_keys, 2);
+    }
+
+    #[rstest]
+    fn snapshot_keeps_bank_n_clock_after_newer_clock_write() {
+        let ev = make_all_sysvar_inputs(Limits::hard_limits(), None);
+        let expected_clock_raw = make_clock_raw(100);
+        let (_sandbox, writer, client, manifest) = setup_writer_and_client("u4fclk", ev);
+
+        // Simulate bank N+1 writing Clock before acquire_latest runs.
+        writer.update_watermark(&CLOCK_SYSVAR_KEY, 6_001, 101).expect("bank 101 Clock write");
+
+        let snap = client
+            .acquire_latest(&manifest)
+            .expect("acquire bank 100 snapshot after newer Clock write");
+
+        // Simulate bank N+2 writing Clock after acquire_latest returned.
+        writer.update_watermark(&CLOCK_SYSVAR_KEY, 6_002, 102).expect("bank 102 Clock write");
+
+        assert_eq!(snap.bank().slot, 100);
+        assert_eq!(snap.clock().slot, 100);
+        assert_eq!(snap.clock().raw_bytes.as_slice(), expected_clock_raw.as_slice());
+        match snap.account(&CLOCK_SYSVAR_KEY).expect("Clock in snapshot") {
+            FrozenAccountRef::Present(acc) => {
+                assert_eq!(acc.data, expected_clock_raw);
+                assert_eq!(acc.last_write_slot, Some(100));
+            }
+            FrozenAccountRef::Absent(_) => panic!("Clock sysvar must be Present"),
+        }
+
+        let receipt = snap
+            .check_freshness(&[[0x01u8; 32], CLOCK_SYSVAR_KEY])
+            .expect("bank 100 snapshot remains fresh after newer Clock writes");
+        assert_eq!(receipt.checked_keys, 1);
+        assert_eq!(receipt.exempt_sysvar_keys, 1);
     }
 }

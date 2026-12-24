@@ -54,16 +54,17 @@ pub use control::{
 pub use error::{Invalidation, IpcErrorCode, PublicationError, SnapshotError};
 pub use identity::{
     AbsenceEvidence, AccountRecord, BankRecord, BaselineBatchRecord, CompletionRecord,
-    CoverageRecord, EMPTY_DATA_SHA256, FreshnessReceipt, FrozenClock, GenerationHeader,
-    KeyCountRecord, ManifestEntry, OwnedAccountRecord, OwnedBaselineBatch, PathProof,
-    PathProofNode, PublicationIdentity, PublicationRecord, SCHEMA_ID_ASCII, SourceRecord,
-    domain_hash, raw_sha256, schema_id,
+    ControlReceipt, CoverageRecord, EMPTY_DATA_SHA256, FreshnessReceipt, FrozenClock,
+    GenerationHeader, KeyCountRecord, ManifestEntry, OwnedAccountRecord, OwnedBaselineBatch,
+    PathProof, PathProofNode, PublicationIdentity, PublicationRecord, SCHEMA_ID_ASCII,
+    SourceRecord, domain_hash, raw_sha256, schema_id,
 };
 pub use layout::{
     AccountSourceKind, AccountState, CLOCK_ACCOUNT_DATA_LEN, CLOCK_SYSVAR_KEY,
     COMPLETION_CHECKS_FULL, CTRL_MAGIC, CompletionKind, ControlState, FORMAT_MAJOR, FORMAT_MINOR,
-    IPC_MAGIC, IpcOpcode, Limits, PAGE_MAGIC, PresencePolicy, SYSVAR_OWNER, SourceClass, align64,
-    align4096,
+    IPC_MAGIC, IpcOpcode, Limits, PAGE_MAGIC, PER_SLOT_SYSVAR_KEYS, PresencePolicy,
+    RECENT_BLOCKHASHES_SYSVAR_KEY, SLOT_HASHES_SYSVAR_KEY, SLOT_HISTORY_SYSVAR_KEY, SYSVAR_OWNER,
+    SourceClass, align64, align4096, is_per_slot_sysvar_key,
 };
 #[cfg(any(test, feature = "test-util"))]
 pub use reader::AcquireHooks;

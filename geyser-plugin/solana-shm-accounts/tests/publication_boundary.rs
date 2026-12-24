@@ -1755,6 +1755,52 @@ fn pin_before_copy_prevents_generation_reuse() {
 }
 
 #[cfg(feature = "test-util")]
+fn build_runtime_clock_bootstrap_inputs() -> PublicationInputs {
+    let mut ev = build_g8_bootstrap_inputs();
+    for entry in &mut ev.manifest {
+        if entry.key == CLOCK_SYSVAR_KEY {
+            entry.source_class = SourceClass::ProgramAndRuntime;
+        }
+    }
+    let clock_100 = make_g8_clock_account(100);
+    let delta_100 = vec![clock_100.clone()];
+    let events_100 =
+        compute_account_events_digest(&[(1002, 1_002_000, clock_100)]).expect("events_100 digest");
+    let tx_empty = hash_transactions(&[]).expect("empty tx digest");
+    let ent_empty = hash_entries(&[]).expect("empty entries digest");
+    let facts = CompletionFacts {
+        kind: CompletionKind::BootstrapRoot,
+        account_fence_seq: 1003,
+        signed_callbacks: 0,
+        null_callbacks: 1,
+        expected_transactions: 0,
+        observed_transactions: 0,
+        expected_entries: 0,
+        observed_entries: 0,
+        first_account_seq: 1002,
+        last_account_seq: 1002,
+        duplicate_account_callbacks: 0,
+        parent_publication_id: [0u8; 32],
+        account_events_digest: events_100,
+        transactions_digest: tx_empty,
+        entries_digest: ent_empty,
+        first_account_mono_ns: 1_002_000,
+        last_account_mono_ns: 1_002_000,
+        seal_mono_ns: 1_004_001,
+    };
+    ev.completion = VerifiedCompletion::verify(
+        &facts,
+        &ev.bank,
+        &ev.manifest,
+        &ev.key_counts,
+        &delta_100,
+        &ev.limits,
+    )
+    .expect("verify runtime-clock bootstrap completion");
+    ev
+}
+
+#[cfg(feature = "test-util")]
 #[rstest]
 #[case::socket_disconnect(0)]
 #[case::writer_death(1)]
@@ -1763,7 +1809,7 @@ fn disconnect_and_writer_death_revoke_execution(#[case] case_id: usize) {
     let data_root = sandbox.path().join("d");
     let socket_path = sandbox.path().join("c.sock");
 
-    let boot_ev = build_g8_bootstrap_inputs();
+    let boot_ev = build_runtime_clock_bootstrap_inputs();
     let writer = PublicationWriter::create(PublicationWriterConfig {
         data_root,
         socket_path: socket_path.clone(),

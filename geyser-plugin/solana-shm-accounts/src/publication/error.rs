@@ -2,6 +2,8 @@
 
 use thiserror::Error;
 
+use crate::publication::layout::SourceClass;
+
 /// Structural or runtime invalidation codes frozen in spec §2.2.5.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u64)]
@@ -321,4 +323,7 @@ pub enum SnapshotError {
 
     #[error("snapshot has no live source health handle attached")]
     MissingHealthHandle,
+
+    #[error("per-slot sysvar key registered under non-ProgramAndRuntime source class: {actual:?}")]
+    InvalidSysvarSourceClass { key: [u8; 32], actual: SourceClass },
 }

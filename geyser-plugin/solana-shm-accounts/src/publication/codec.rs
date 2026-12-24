@@ -575,6 +575,7 @@ impl ValidatedPage {
         CompletionRecord,
         FrozenClock,
         u64,
+        Vec<ManifestEntry>,
         Vec<OwnedAccountRecord>,
     ) {
         (
@@ -586,6 +587,7 @@ impl ValidatedPage {
             self.completion,
             self.clock,
             self.header.file_len,
+            self.manifest,
             self.accounts,
         )
     }

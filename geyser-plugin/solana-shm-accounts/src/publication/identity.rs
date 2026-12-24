@@ -420,6 +420,16 @@ pub struct AbsenceEvidence {
     pub signature: Option<[u8; 64]>,
 }
 
+/// Receipt proving a control-only health check succeeded against the live control area.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ControlReceipt {
+    pub identity: PublicationIdentity,
+    pub checked_at_mono_ns: u64,
+    pub heartbeat_mono_ns: u64,
+    pub revocation_epoch: u64,
+    pub ingress_high_seq: u64,
+}
+
 /// Receipt proving a freshness check succeeded against the live control area (§2.3.3 / §2.3.5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FreshnessReceipt {
@@ -428,7 +438,10 @@ pub struct FreshnessReceipt {
     pub heartbeat_mono_ns: u64,
     pub revocation_epoch: u64,
     pub ingress_high_seq: u64,
+    /// Number of non-exempt manifest keys whose per-key watermarks were checked.
     pub checked_keys: usize,
+    /// Number of per-slot sysvar keys (`SourceClass::ProgramAndRuntime`) exempt from watermark checks.
+    pub exempt_sysvar_keys: usize,
 }
 
 /// Computes `H("blockmeta", ...)` per spec §2.1.8.
