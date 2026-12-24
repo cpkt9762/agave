@@ -541,12 +541,15 @@ impl OptimisticallyConfirmedBankTracker {
                             max_transactions_per_entry: bank.transactions_per_entry_max(),
                         },
                     });
-
-                    Self::notify_slot_status(
-                        slot_notification_subscribers,
-                        SlotNotification::Frozen((bank.slot(), bank.parent_slot(), bank.bank_id())),
-                    );
                 }
+
+                // Always emit Geyser Frozen (Processed) status even if the bank was already
+                // squashed into a root (`bank.parent()` is `None`); `parent_slot` and `bank_id`
+                // remain valid fields on `Bank`.
+                Self::notify_slot_status(
+                    slot_notification_subscribers,
+                    SlotNotification::Frozen((frozen_slot, bank.parent_slot(), bank.bank_id())),
+                );
 
                 if pending_optimistically_confirmed_banks.remove(&(bank.slot(), bank.hash())) {
                     debug!(
@@ -1394,6 +1397,115 @@ mod tests {
                 .any(|n| matches!(n, SlotNotification::OptimisticallyConfirmed(1, _))),
             "slot 1 was already delivered by the walk and must not be delivered again; got \
              {notifications:?}"
+        );
+    }
+
+    #[test]
+    fn test_frozen_notification_emitted_when_parent_squashed_into_root() {
+        let exit = Arc::new(AtomicBool::new(false));
+        let GenesisConfigInfo { genesis_config, .. } = create_genesis_config(100);
+        let bank = Bank::new_for_tests(&genesis_config);
+        let bank_forks = BankForks::new_rw_arc(bank);
+
+        let bank0 = bank_forks
+            .read()
+            .expect("bank_forks read lock")
+            .get(0)
+            .expect("slot 0 bank");
+        let bank1 = Bank::new_from_parent(bank0, SlotLeader::default(), 1);
+        bank_forks
+            .write()
+            .expect("bank_forks write lock")
+            .insert(bank1);
+        let bank1 = bank_forks
+            .read()
+            .expect("bank_forks read lock")
+            .get(1)
+            .expect("slot 1 bank");
+        bank1.freeze();
+
+        let bank2 = Bank::new_from_parent(bank1, SlotLeader::default(), 2);
+        bank_forks
+            .write()
+            .expect("bank_forks write lock")
+            .insert(bank2);
+        let bank2 = bank_forks
+            .read()
+            .expect("bank_forks read lock")
+            .get(2)
+            .expect("slot 2 bank");
+        bank2.freeze();
+
+        let expected_slot = bank2.slot();
+        let expected_parent_slot = bank2.parent_slot();
+        let expected_bank_id = bank2.bank_id();
+        assert_eq!(expected_slot, 2);
+        assert_eq!(expected_parent_slot, 1);
+        assert!(bank2.parent().is_some());
+
+        // Squash bank2 into the root before the tracker processes BankNotification::Frozen,
+        // dropping the parent Arc link while preserving slot, parent_slot, and bank_id.
+        bank_forks
+            .write()
+            .expect("bank_forks write lock")
+            .set_root(2, None, None);
+        assert!(
+            bank2.parent().is_none(),
+            "root squash must clear bank.parent()"
+        );
+
+        let optimistically_confirmed_bank =
+            OptimisticallyConfirmedBank::locked_from_bank_forks_root(&bank_forks);
+        let block_commitment_cache = Arc::new(RwLock::new(BlockCommitmentCache::default()));
+        let max_complete_transaction_status_slot = Arc::new(AtomicU64::default());
+        let subscriptions = Arc::new(RpcSubscriptions::new_for_tests(
+            exit,
+            max_complete_transaction_status_slot,
+            bank_forks.clone(),
+            block_commitment_cache,
+            optimistically_confirmed_bank.clone(),
+        ));
+
+        let (sender, receiver) = bounded(16);
+        let slot_notification_subscribers = Some(Arc::new(RwLock::new(vec![sender])));
+        let mut pending_optimistically_confirmed_banks = PendingOptimisticallyConfirmedBanks::new();
+        let mut last_notified_confirmed_slot: Slot = 0;
+        let mut highest_confirmed_slot: Slot = 0;
+        let mut newest_root_slot: Slot = 0;
+
+        OptimisticallyConfirmedBankTracker::process_notification(
+            (BankNotification::Frozen(bank2), None),
+            &bank_forks,
+            &optimistically_confirmed_bank,
+            &subscriptions,
+            &mut pending_optimistically_confirmed_banks,
+            &mut last_notified_confirmed_slot,
+            &mut highest_confirmed_slot,
+            &mut newest_root_slot,
+            &slot_notification_subscribers,
+            None,
+            &None,
+        );
+
+        let mut notifications = Vec::new();
+        while let Ok(notification) = receiver.try_recv() {
+            notifications.push(notification);
+        }
+        assert_eq!(
+            notifications.len(),
+            1,
+            "expected exactly one Frozen notification, got {notifications:?}"
+        );
+        assert!(
+            matches!(
+                notifications[0],
+                SlotNotification::Frozen((slot, parent_slot, bank_id))
+                    if slot == expected_slot
+                        && parent_slot == expected_parent_slot
+                        && bank_id == expected_bank_id
+            ),
+            "unexpected notification: {:?}",
+            notifications[0]
         );
     }
 }
