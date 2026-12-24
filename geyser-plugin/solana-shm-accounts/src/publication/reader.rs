@@ -5,7 +5,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use crate::publication::codec::{PublicationCodec, ValidatedPage, compute_manifest_digest};
+use crate::publication::codec::{
+    PublicationCodec, ValidatedPage, VerifiedReaderBaselines, VerifiedSnapshotParts,
+    compute_manifest_digest,
+};
 use crate::publication::control::{
     ControlRegionReader, PeerHealthProbe, PinClient, check_fd_identity,
     format_generation_file_name, monotonic_now_ns, open_readonly_regular_file,
@@ -365,6 +368,7 @@ pub struct FrozenExecutionSnapshot {
 }
 
 impl FrozenExecutionSnapshot {
+    #[allow(dead_code)]
     pub(crate) fn from_validated(
         page: ValidatedPage,
         copied_at_mono_ns: u64,
@@ -380,8 +384,43 @@ impl FrozenExecutionSnapshot {
             clock,
             file_len,
             manifest,
-            owned_accounts,
+            accounts,
         ) = page.into_snapshot_parts();
+        Self::from_verified_snapshot_parts(
+            VerifiedSnapshotParts {
+                identity,
+                publication,
+                source,
+                coverage,
+                bank,
+                completion,
+                clock,
+                file_len,
+                manifest,
+                accounts,
+            },
+            copied_at_mono_ns,
+            health,
+        )
+    }
+
+    pub(crate) fn from_verified_snapshot_parts(
+        parts: VerifiedSnapshotParts,
+        copied_at_mono_ns: u64,
+        health: Option<Arc<SourceHealthHandle>>,
+    ) -> Self {
+        let VerifiedSnapshotParts {
+            identity,
+            publication,
+            source,
+            coverage,
+            bank,
+            completion,
+            clock,
+            file_len,
+            manifest,
+            accounts: owned_accounts,
+        } = parts;
 
         debug_assert_eq!(manifest.len(), owned_accounts.len());
         let accounts = manifest
@@ -600,12 +639,86 @@ pub struct AcquireHooks<'a> {
     pub before_release_pin: Option<&'a mut dyn FnMut(u64, u64)>,
 }
 
-/// Atomically tracks active retained snapshots and in-flight acquire reservations (P2-03).
+/// RAII ticket refunding `cache_bytes` in [`RetainedViewsState`] strictly AFTER the cached
+/// baseline payloads have been dropped (sol-review #6).
+#[derive(Debug)]
+struct ReaderCacheBudgetTicket {
+    state: Arc<Mutex<RetainedViewsState>>,
+    bytes: usize,
+}
+
+impl Drop for ReaderCacheBudgetTicket {
+    fn drop(&mut self) {
+        if self.bytes == 0 {
+            return;
+        }
+        if let Ok(mut guard) = self.state.lock() {
+            guard.cache_bytes = guard.cache_bytes.saturating_sub(self.bytes);
+            self.bytes = 0;
+        }
+    }
+}
+
+/// Shared reader baseline cache with RAII byte accounting.
+///
+/// Drop order invariant: `inner` drops FIRST (freeing all raw baseline `Vec<u8>` buffers),
+/// then `_accounting` drops LAST to refund `cache_bytes`.
+#[derive(Debug)]
+struct CachedReaderBaselines {
+    inner: VerifiedReaderBaselines,
+    _accounting: ReaderCacheBudgetTicket,
+}
+
+/// RAII ticket refunding `idle_scratch_bytes` in [`RetainedViewsState`] strictly AFTER the
+/// scratch `Vec<u8>` allocation has been dropped (sol-review #1 / #6).
+#[derive(Debug)]
+struct ScratchBudgetTicket {
+    state: Arc<Mutex<RetainedViewsState>>,
+    bytes: usize,
+}
+
+impl ScratchBudgetTicket {
+    fn disarm(mut self) -> usize {
+        let bytes = self.bytes;
+        self.bytes = 0;
+        bytes
+    }
+}
+
+impl Drop for ScratchBudgetTicket {
+    fn drop(&mut self) {
+        if self.bytes == 0 {
+            return;
+        }
+        if let Ok(mut guard) = self.state.lock() {
+            guard.idle_scratch_bytes = guard.idle_scratch_bytes.saturating_sub(self.bytes);
+            self.bytes = 0;
+        }
+    }
+}
+
+/// Parked reusable copy buffer with RAII byte accounting.
+///
+/// Drop order invariant: `buf` drops FIRST (freeing the heap allocation), then `accounting`
+/// drops LAST to refund `idle_scratch_bytes`.
+#[derive(Debug)]
+struct ParkedScratch {
+    buf: Vec<u8>,
+    accounting: ScratchBudgetTicket,
+}
+
+/// Atomically tracks active retained snapshots, in-flight acquire reservations, idle copy
+/// scratch capacity, and the verified baseline cache under the single `max_retained_snapshot_bytes`
+/// quota (P2-03 / C6 / C7).
 #[derive(Debug, Default)]
 struct RetainedViewsState {
     views: Vec<(Weak<FrozenExecutionSnapshot>, usize)>,
     reserved_count: usize,
     reserved_bytes: usize,
+    idle_scratch: Option<ParkedScratch>,
+    idle_scratch_bytes: usize,
+    baseline_cache: Option<Arc<CachedReaderBaselines>>,
+    cache_bytes: usize,
 }
 
 impl RetainedViewsState {
@@ -616,21 +729,29 @@ impl RetainedViewsState {
     fn live_bytes(&self) -> usize {
         self.views.iter().fold(0usize, |acc, &(_, b)| acc.saturating_add(b))
     }
+
+    fn total_accounted_bytes(&self) -> usize {
+        self.live_bytes()
+            .saturating_add(self.reserved_bytes)
+            .saturating_add(self.idle_scratch_bytes)
+            .saturating_add(self.cache_bytes)
+    }
 }
 
-/// RAII reservation guard for reader snapshot count and byte caps (P2-03).
+/// RAII reservation guard for reader snapshot count and byte caps (P2-03 / C7).
 ///
-/// Reserves count before acquiring and bytes before allocating the owned copy buffer;
+/// Reserves count before acquiring and bytes before allocating/borrowing the copy buffer;
 /// automatically refunds both on any early error or drop unless committed.
 struct RetentionReservation<'a> {
-    state: &'a Mutex<RetainedViewsState>,
+    state: &'a Arc<Mutex<RetainedViewsState>>,
     count_reserved: bool,
     bytes_reserved: usize,
+    snapshot_bytes: usize,
 }
 
 impl<'a> RetentionReservation<'a> {
     fn reserve_slot(
-        state: &'a Mutex<RetainedViewsState>,
+        state: &'a Arc<Mutex<RetainedViewsState>>,
         max_snapshots: usize,
     ) -> Result<Self, PublicationError> {
         let mut guard = state.lock().map_err(|_| PublicationError::SourceUnhealthy {
@@ -646,45 +767,198 @@ impl<'a> RetentionReservation<'a> {
             });
         }
         guard.reserved_count = guard.reserved_count.saturating_add(1);
-        Ok(Self { state, count_reserved: true, bytes_reserved: 0 })
+        Ok(Self { state, count_reserved: true, bytes_reserved: 0, snapshot_bytes: 0 })
     }
 
-    fn reserve_bytes(&mut self, bytes: usize, max_bytes: usize) -> Result<(), PublicationError> {
+    /// Atomically reserves `needed_bytes` (or borrows a parked idle scratch buffer of sufficient
+    /// capacity under the same `max_bytes` quota) before copying a generation file (P2-03 / C7).
+    ///
+    /// If needed to fit within `max_bytes`, evicts unborrowed idle scratch and/or baseline cache
+    /// (freeing payload memory before reducing accounted bytes) before failing with `ResourceLimit`.
+    fn reserve_bytes_and_take_scratch(
+        &mut self,
+        needed_bytes: usize,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, PublicationError> {
+        let mut evicted_cache: Option<Arc<CachedReaderBaselines>> = None;
+        let mut evicted_scratch: Option<ParkedScratch> = None;
+
+        for pass in 0..2 {
+            // Drop any evicted payload strictly outside the mutex so RAII tickets cannot deadlock
+            // and heap memory is freed BEFORE idle_scratch_bytes / cache_bytes are decremented.
+            drop(evicted_scratch.take());
+            drop(evicted_cache.take());
+
+            let mut guard = self.state.lock().map_err(|_| PublicationError::SourceUnhealthy {
+                reason: "retained views mutex poisoned",
+            })?;
+            guard.prune();
+
+            // Fast path: atomically transfer parked idle scratch buffer if its capacity covers
+            // `needed_bytes` (zero gap between idle_scratch_bytes and reserved_bytes).
+            if guard.idle_scratch.as_ref().is_some_and(|p| p.buf.capacity() >= needed_bytes)
+                && let Some(parked) = guard.idle_scratch.take()
+            {
+                let cap = parked.accounting.bytes;
+                let total_without_idle = guard.total_accounted_bytes().saturating_sub(cap);
+                let total = total_without_idle.checked_add(cap).ok_or(
+                    PublicationError::ArithmeticOverflow {
+                        context: "reader_retained_snapshot_bytes",
+                    },
+                )?;
+                if total <= max_bytes {
+                    let disarmed = parked.accounting.disarm();
+                    guard.idle_scratch_bytes = guard.idle_scratch_bytes.saturating_sub(disarmed);
+                    guard.reserved_bytes = guard.reserved_bytes.saturating_add(disarmed);
+                    self.bytes_reserved = self.bytes_reserved.saturating_add(disarmed);
+                    self.snapshot_bytes = needed_bytes;
+                    return Ok(Some(parked.buf));
+                }
+                // Parked buffer exceeds max_bytes: drop it outside the lock before retrying.
+                evicted_scratch = Some(parked);
+                if pass == 0 {
+                    continue;
+                }
+            }
+
+            // If an undersized idle scratch exists, evict and free it outside the lock BEFORE
+            // decrementing idle_scratch_bytes or allocating a fresh buffer (sol-review #1).
+            if pass == 0 && guard.idle_scratch.is_some() {
+                let scratch_cap = guard.idle_scratch_bytes;
+                evicted_scratch = guard.idle_scratch.take();
+                let projected = guard
+                    .total_accounted_bytes()
+                    .saturating_sub(scratch_cap)
+                    .saturating_add(needed_bytes);
+                if projected > max_bytes
+                    && guard.baseline_cache.as_ref().is_some_and(|c| Arc::strong_count(c) == 1)
+                {
+                    evicted_cache = guard.baseline_cache.take();
+                }
+                continue;
+            }
+
+            let next_bytes = guard.total_accounted_bytes().checked_add(needed_bytes).ok_or(
+                PublicationError::ArithmeticOverflow { context: "reader_retained_snapshot_bytes" },
+            )?;
+            if next_bytes > max_bytes {
+                // Before rejecting, evict an unborrowed baseline cache if that frees room.
+                if pass == 0
+                    && guard.baseline_cache.as_ref().is_some_and(|c| Arc::strong_count(c) == 1)
+                {
+                    evicted_cache = guard.baseline_cache.take();
+                    continue;
+                }
+                return Err(PublicationError::ResourceLimit {
+                    resource: "reader_retained_snapshot_bytes",
+                    current: next_bytes as u64,
+                    limit: max_bytes as u64,
+                });
+            }
+
+            guard.reserved_bytes = guard.reserved_bytes.saturating_add(needed_bytes);
+            self.bytes_reserved = self.bytes_reserved.saturating_add(needed_bytes);
+            self.snapshot_bytes = needed_bytes;
+            return Ok(None);
+        }
+
+        Err(PublicationError::ResourceLimit {
+            resource: "reader_retained_snapshot_bytes",
+            current: needed_bytes as u64,
+            limit: max_bytes as u64,
+        })
+    }
+
+    fn grow_reserved_if_needed(
+        &mut self,
+        actual_capacity: usize,
+        max_bytes: usize,
+    ) -> Result<(), PublicationError> {
+        if actual_capacity <= self.bytes_reserved {
+            return Ok(());
+        }
+        let extra = actual_capacity - self.bytes_reserved;
         let mut guard = self.state.lock().map_err(|_| PublicationError::SourceUnhealthy {
             reason: "retained views mutex poisoned",
         })?;
         guard.prune();
-        let current_bytes = guard.live_bytes().saturating_add(guard.reserved_bytes);
-        let next_bytes =
-            current_bytes.checked_add(bytes).ok_or(PublicationError::ArithmeticOverflow {
-                context: "reader_retained_snapshot_bytes",
-            })?;
-        if next_bytes > max_bytes {
+        let next_total = guard.total_accounted_bytes().checked_add(extra).ok_or(
+            PublicationError::ArithmeticOverflow { context: "reader_retained_snapshot_bytes" },
+        )?;
+        if next_total > max_bytes {
             return Err(PublicationError::ResourceLimit {
                 resource: "reader_retained_snapshot_bytes",
-                current: next_bytes as u64,
+                current: next_total as u64,
                 limit: max_bytes as u64,
             });
         }
-        guard.reserved_bytes = guard.reserved_bytes.saturating_add(bytes);
-        self.bytes_reserved = self.bytes_reserved.saturating_add(bytes);
+        guard.reserved_bytes = guard.reserved_bytes.saturating_add(extra);
+        self.bytes_reserved = self.bytes_reserved.saturating_add(extra);
         Ok(())
     }
 
-    fn commit(mut self, snapshot: &Arc<FrozenExecutionSnapshot>) -> Result<(), PublicationError> {
-        let mut guard = self.state.lock().map_err(|_| PublicationError::SourceUnhealthy {
-            reason: "retained views mutex poisoned",
-        })?;
-        guard.prune();
-        guard.views.push((Arc::downgrade(snapshot), self.bytes_reserved));
-        if self.count_reserved {
-            guard.reserved_count = guard.reserved_count.saturating_sub(1);
-            self.count_reserved = false;
+    fn commit(
+        mut self,
+        snapshot: &Arc<FrozenExecutionSnapshot>,
+        scratch_buf: Vec<u8>,
+        candidate_baselines: Option<VerifiedReaderBaselines>,
+        max_bytes: usize,
+    ) -> Result<(), PublicationError> {
+        let mut to_drop_scratch: Option<ParkedScratch> = None;
+        let mut to_drop_cache: Option<VerifiedReaderBaselines> = None;
+        {
+            let mut guard = self.state.lock().map_err(|_| PublicationError::SourceUnhealthy {
+                reason: "retained views mutex poisoned",
+            })?;
+            guard.prune();
+            guard.views.push((Arc::downgrade(snapshot), self.snapshot_bytes));
+            if self.count_reserved {
+                guard.reserved_count = guard.reserved_count.saturating_sub(1);
+                self.count_reserved = false;
+            }
+            if self.bytes_reserved > 0 {
+                guard.reserved_bytes = guard.reserved_bytes.saturating_sub(self.bytes_reserved);
+                self.bytes_reserved = 0;
+            }
+
+            // Park the initialized scratch buffer if slot is free and its capacity fits within
+            // max_bytes; otherwise keep its bytes accounted until the allocation is freed outside
+            // the mutex (sol-review #1: free memory before decrementing accounted bytes).
+            let scratch_cap = scratch_buf.capacity();
+            if scratch_cap > 0 {
+                let ticket =
+                    ScratchBudgetTicket { state: Arc::clone(self.state), bytes: scratch_cap };
+                if guard.idle_scratch.is_none()
+                    && guard.total_accounted_bytes().saturating_add(scratch_cap) <= max_bytes
+                {
+                    guard.idle_scratch_bytes = guard.idle_scratch_bytes.saturating_add(scratch_cap);
+                    guard.idle_scratch =
+                        Some(ParkedScratch { buf: scratch_buf, accounting: ticket });
+                } else {
+                    guard.idle_scratch_bytes = guard.idle_scratch_bytes.saturating_add(scratch_cap);
+                    to_drop_scratch = Some(ParkedScratch { buf: scratch_buf, accounting: ticket });
+                }
+            }
+
+            // Install verified baseline cache only after full page + pin ACK + control checks
+            // succeeded, and only if its exact capacity fits within max_bytes.
+            if let Some(bl) = candidate_baselines {
+                let bl_cap = bl.capacity_bytes();
+                if guard.baseline_cache.is_none()
+                    && guard.total_accounted_bytes().saturating_add(bl_cap) <= max_bytes
+                {
+                    guard.cache_bytes = guard.cache_bytes.saturating_add(bl_cap);
+                    let ticket =
+                        ReaderCacheBudgetTicket { state: Arc::clone(self.state), bytes: bl_cap };
+                    guard.baseline_cache =
+                        Some(Arc::new(CachedReaderBaselines { inner: bl, _accounting: ticket }));
+                } else {
+                    to_drop_cache = Some(bl);
+                }
+            }
         }
-        if self.bytes_reserved > 0 {
-            guard.reserved_bytes = guard.reserved_bytes.saturating_sub(self.bytes_reserved);
-            self.bytes_reserved = 0;
-        }
+        drop(to_drop_scratch);
+        drop(to_drop_cache);
         Ok(())
     }
 }
@@ -712,7 +986,7 @@ pub struct PublicationClient {
     config: PublicationClientConfig,
     health: Arc<SourceHealthHandle>,
     pin_client: Mutex<PinClient>,
-    retained_views: Mutex<RetainedViewsState>,
+    retained_views: Arc<Mutex<RetainedViewsState>>,
 }
 
 impl PublicationClient {
@@ -752,8 +1026,22 @@ impl PublicationClient {
             config,
             health,
             pin_client: Mutex::new(pin_client),
-            retained_views: Mutex::new(RetainedViewsState::default()),
+            retained_views: Arc::new(Mutex::new(RetainedViewsState::default())),
         })
+    }
+
+    fn clear_cached_state(&self, clear_scratch: bool) {
+        let (evicted_cache, evicted_scratch) = match self.retained_views.lock() {
+            Ok(mut guard) => {
+                let cache = guard.baseline_cache.take();
+                let scratch = if clear_scratch { guard.idle_scratch.take() } else { None };
+                (cache, scratch)
+            }
+            Err(_) => (None, None),
+        };
+        // Drop strictly outside the mutex so allocations are freed BEFORE RAII tickets refund bytes.
+        drop(evicted_scratch);
+        drop(evicted_cache);
     }
 
     /// Acquires, pins, copies, decodes, verifies, and releases the latest immutable generation (§2.1.7, §2.3.3).
@@ -780,15 +1068,57 @@ impl PublicationClient {
         self.acquire_latest_inner(expected, hooks)
     }
 
+    #[cfg(any(test, feature = "test-util"))]
+    #[must_use]
+    pub fn has_warm_baseline_cache_for_test(&self) -> bool {
+        self.retained_views.lock().map(|g| g.baseline_cache.is_some()).unwrap_or(false)
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    #[must_use]
+    pub fn reader_budget_snapshot_for_test(&self) -> (usize, usize, usize, usize) {
+        match self.retained_views.lock() {
+            Ok(mut g) => {
+                g.prune();
+                (g.live_bytes(), g.reserved_bytes, g.idle_scratch_bytes, g.cache_bytes)
+            }
+            Err(_) => (0, 0, 0, 0),
+        }
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn corrupt_baseline_cache_request_for_test(&self, batch_idx: usize, byte_idx: usize) {
+        if let Ok(mut g) = self.retained_views.lock()
+            && let Some(ref mut arc) = g.baseline_cache
+            && let Some(cached) = Arc::get_mut(arc)
+        {
+            cached.inner.corrupt_request_byte_for_test(batch_idx, byte_idx);
+        }
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn corrupt_baseline_cache_record_for_test(&self, batch_idx: usize, byte_idx: usize) {
+        if let Ok(mut g) = self.retained_views.lock()
+            && let Some(ref mut arc) = g.baseline_cache
+            && let Some(cached) = Arc::get_mut(arc)
+        {
+            cached.inner.corrupt_record_hint_for_test(batch_idx, byte_idx);
+        }
+    }
+
     fn acquire_latest_inner(
         &self,
         expected: &LsManifest,
         #[cfg(any(test, feature = "test-util"))] hooks: &mut AcquireHooks<'_>,
     ) -> Result<Arc<FrozenExecutionSnapshot>, PublicationError> {
         if self.health.control.manifest_digest() != expected.manifest_digest() {
+            self.clear_cached_state(false);
             return Err(PublicationError::ManifestMismatch);
         }
-        self.health.control.verify_path_inode()?;
+        if let Err(err) = self.health.control.verify_path_inode() {
+            self.clear_cached_state(false);
+            return Err(err);
+        }
 
         // Atomically reserve a snapshot retention slot before pinning or copying (P2-03).
         // Automatically refunded on any error return.
@@ -800,7 +1130,15 @@ impl PublicationClient {
         // At most one retry when head advances before Pin and returns PublicationGone (§2.1.7).
         for attempt in 0..2 {
             let ctrl_before = self.health.control.read_snapshot();
-            self.validate_control_before_pin(&ctrl_before)?;
+            if let Err(err) = self.validate_control_before_pin(&ctrl_before) {
+                if matches!(
+                    err,
+                    PublicationError::Revoked { .. } | PublicationError::EpochMismatch { .. }
+                ) {
+                    self.clear_cached_state(false);
+                }
+                return Err(err);
+            }
             let gen_num = ctrl_before.latest_generation;
 
             #[cfg(any(test, feature = "test-util"))]
@@ -813,6 +1151,8 @@ impl PublicationClient {
                     PublicationError::SourceUnhealthy { reason: "pin client mutex poisoned" }
                 })?;
                 if !pc.poll_peer_alive() {
+                    drop(pc);
+                    self.clear_cached_state(true);
                     return Err(PublicationError::Revoked {
                         reason: Invalidation::SourceChanged,
                         revocation_epoch: ctrl_before.revocation_epoch,
@@ -830,18 +1170,23 @@ impl PublicationClient {
                 cb(gen_num, pin_ack.pin_id);
             }
 
-            // Atomically reserve owned-bytes budget before allocating the copy buffer (P2-03).
+            // Atomically reserve owned-bytes budget and borrow any parked scratch buffer (P2-03 / C7).
             let needed_bytes = usize::try_from(pin_ack.file_len)
                 .map_err(|_| PublicationError::ArithmeticOverflow { context: "reader_copy_len" })?;
-            if let Err(err) =
-                reservation.reserve_bytes(needed_bytes, self.config.max_retained_snapshot_bytes)
-            {
-                self.release_pin_best_effort(pin_ack.pin_id);
-                return Err(err);
-            }
+            let borrowed_scratch = match reservation.reserve_bytes_and_take_scratch(
+                needed_bytes,
+                self.config.max_retained_snapshot_bytes,
+            ) {
+                Ok(buf) => buf,
+                Err(err) => {
+                    self.release_pin_best_effort(pin_ack.pin_id);
+                    return Err(err);
+                }
+            };
 
             // Copy pinned immutable generation into private owned Vec<u8> within copy deadline.
-            let copy_res = self.copy_pinned_generation(gen_num, pin_ack.file_len);
+            let copy_res =
+                self.copy_pinned_generation_into(gen_num, pin_ack.file_len, borrowed_scratch);
             let owned_bytes = match copy_res {
                 Ok(b) => b,
                 Err(err) => {
@@ -849,25 +1194,64 @@ impl PublicationClient {
                     return Err(err);
                 }
             };
+            if let Err(err) = reservation.grow_reserved_if_needed(
+                owned_bytes.capacity(),
+                self.config.max_retained_snapshot_bytes,
+            ) {
+                drop(owned_bytes);
+                self.release_pin_best_effort(pin_ack.pin_id);
+                return Err(err);
+            }
 
             #[cfg(any(test, feature = "test-util"))]
             if let Some(cb) = hooks.after_copy.as_mut() {
                 cb(gen_num);
             }
 
-            // Decode and strictly validate all headers, records, offsets, and digests.
-            let validated = match PublicationCodec::decode(&owned_bytes) {
+            // Clone Arc handle to any warm verified baseline cache and determine remaining
+            // budget available for building a candidate baseline cache on a cold miss.
+            let (cached_baselines, max_cache_bytes) = match self.retained_views.lock() {
+                Ok(mut g) => {
+                    g.prune();
+                    let cache = g.baseline_cache.as_ref().map(Arc::clone);
+                    let avail = if cache.is_some() {
+                        0
+                    } else {
+                        self.config
+                            .max_retained_snapshot_bytes
+                            .saturating_sub(g.total_accounted_bytes())
+                    };
+                    (cache, avail)
+                }
+                Err(_) => (None, 0),
+            };
+
+            // Decode and strictly validate all headers, records, offsets, and digests (C6/C7).
+            let (parts, candidate_baselines) = match PublicationCodec::decode_for_snapshot(
+                &owned_bytes,
+                cached_baselines.as_ref().map(|c| &c.inner),
+                max_cache_bytes,
+            ) {
                 Ok(v) => v,
                 Err(err) => {
+                    let had_cache = cached_baselines.is_some();
+                    drop(cached_baselines);
+                    drop(owned_bytes);
+                    if had_cache {
+                        self.clear_cached_state(false);
+                    }
                     self.release_pin_best_effort(pin_ack.pin_id);
                     return Err(err);
                 }
             };
-            drop(owned_bytes);
+            drop(cached_baselines);
 
             if let Err(err) =
-                self.validate_decoded_bindings(&validated, &ctrl_before, &pin_ack, expected)
+                self.validate_decoded_parts_bindings(&parts, &ctrl_before, &pin_ack, expected)
             {
+                drop(candidate_baselines);
+                drop(owned_bytes);
+                self.clear_cached_state(false);
                 self.release_pin_best_effort(pin_ack.pin_id);
                 return Err(err);
             }
@@ -875,13 +1259,15 @@ impl PublicationClient {
             let copied_at_mono_ns = match monotonic_now_ns() {
                 Ok(ts) => ts,
                 Err(err) => {
+                    drop(candidate_baselines);
+                    drop(owned_bytes);
                     self.release_pin_best_effort(pin_ack.pin_id);
                     return Err(err);
                 }
             };
 
-            let snapshot = Arc::new(FrozenExecutionSnapshot::from_validated(
-                validated,
+            let snapshot = Arc::new(FrozenExecutionSnapshot::from_verified_snapshot_parts(
+                parts,
                 copied_at_mono_ns,
                 Some(Arc::clone(&self.health)),
             ));
@@ -889,6 +1275,9 @@ impl PublicationClient {
             // Re-verify control state, source/epoch/revocation, heartbeat, age, and real socket
             // health (P1-09) without comparing per-key watermarks (LS-B U4-F).
             if let Err(err) = snapshot.check_control().map_err(map_snapshot_err) {
+                drop(candidate_baselines);
+                drop(owned_bytes);
+                self.clear_cached_state(false);
                 self.release_pin_best_effort(pin_ack.pin_id);
                 return Err(err);
             }
@@ -903,11 +1292,24 @@ impl PublicationClient {
                 let mut pc = self.pin_client.lock().map_err(|_| {
                     PublicationError::SourceUnhealthy { reason: "pin client mutex poisoned" }
                 })?;
-                pc.release_pin(self.config.expected_coverage_epoch, pin_ack.pin_id)?;
+                if let Err(err) =
+                    pc.release_pin(self.config.expected_coverage_epoch, pin_ack.pin_id)
+                {
+                    drop(pc);
+                    drop(candidate_baselines);
+                    drop(owned_bytes);
+                    return Err(err);
+                }
             }
 
-            // Atomically transfer the reservation into the retained views list.
-            reservation.commit(&snapshot)?;
+            // Atomically commit the snapshot, return the reusable scratch buffer to the bounded
+            // pool (if within quota), and install any newly verified baseline cache (if within quota).
+            reservation.commit(
+                &snapshot,
+                owned_bytes,
+                candidate_baselines,
+                self.config.max_retained_snapshot_bytes,
+            )?;
             return Ok(snapshot);
         }
 
@@ -915,8 +1317,9 @@ impl PublicationClient {
     }
 
     /// Explicitly disconnects the underlying Pin session, revoking execution eligibility
-    /// of this client and every snapshot it previously produced.
+    /// of this client and every snapshot it previously produced, and clears cached buffers.
     pub fn disconnect(&self) -> Result<(), PublicationError> {
+        self.clear_cached_state(true);
         let mut pc = self.pin_client.lock().map_err(|_| PublicationError::SourceUnhealthy {
             reason: "pin client mutex poisoned",
         })?;
@@ -964,10 +1367,11 @@ impl PublicationClient {
         Ok(())
     }
 
-    fn copy_pinned_generation(
+    fn copy_pinned_generation_into(
         &self,
         generation: u64,
         expected_len: u64,
+        scratch: Option<Vec<u8>>,
     ) -> Result<Vec<u8>, PublicationError> {
         let start = Instant::now();
         let deadline = Duration::from_nanos(self.config.copy_timeout_ns);
@@ -977,13 +1381,31 @@ impl PublicationClient {
         let total_usize = usize::try_from(expected_len).map_err(|_| {
             PublicationError::ArithmeticOverflow { context: "copy_pinned_generation" }
         })?;
-        let mut out = Vec::new();
-        out.try_reserve_exact(total_usize).map_err(|_| PublicationError::ResourceLimit {
-            resource: "reader_copy_alloc",
-            current: expected_len,
-            limit: self.config.max_retained_snapshot_bytes as u64,
-        })?;
-        out.resize(total_usize, 0);
+        let mut out = match scratch {
+            Some(mut buf) if buf.capacity() >= total_usize => {
+                // C7: reuse already-initialized scratch memory; only zero any newly exposed tail
+                // if the file grew relative to the previous truncated length.
+                if buf.len() >= total_usize {
+                    buf.truncate(total_usize);
+                } else {
+                    buf.resize(total_usize, 0);
+                }
+                buf
+            }
+            other => {
+                drop(other);
+                let mut fresh = Vec::new();
+                fresh.try_reserve_exact(total_usize).map_err(|_| {
+                    PublicationError::ResourceLimit {
+                        resource: "reader_copy_alloc",
+                        current: expected_len,
+                        limit: self.config.max_retained_snapshot_bytes as u64,
+                    }
+                })?;
+                fresh.resize(total_usize, 0);
+                fresh
+            }
+        };
         let mut offset = 0usize;
         const CHUNK_SIZE: usize = 64 * 1024;
 
@@ -1015,16 +1437,16 @@ impl PublicationClient {
         Ok(out)
     }
 
-    fn validate_decoded_bindings(
+    fn validate_decoded_parts_bindings(
         &self,
-        validated: &ValidatedPage,
+        parts: &VerifiedSnapshotParts,
         ctrl: &crate::publication::control::ControlSnapshot,
         pin_ack: &crate::publication::control::PinAck,
         expected: &LsManifest,
     ) -> Result<(), PublicationError> {
-        let id = validated.identity();
+        let id = &parts.identity;
         if id.source_uuid != self.config.expected_source_uuid
-            || validated.source().os_boot_id != self.config.expected_os_boot_id
+            || parts.source.os_boot_id != self.config.expected_os_boot_id
         {
             return Err(PublicationError::SourceMismatch);
         }
@@ -1043,10 +1465,10 @@ impl PublicationClient {
         if id.publication_id != pin_ack.publication_id {
             return Err(PublicationError::PublicationIdMismatch);
         }
-        if validated.coverage().manifest_digest != expected.manifest_digest() {
+        if parts.coverage.manifest_digest != expected.manifest_digest() {
             return Err(PublicationError::ManifestMismatch);
         }
-        if validated.publication().revocation_epoch != ctrl.revocation_epoch {
+        if parts.publication.revocation_epoch != ctrl.revocation_epoch {
             return Err(PublicationError::Revoked {
                 reason: Invalidation::SourceChanged,
                 revocation_epoch: ctrl.revocation_epoch,
@@ -2399,5 +2821,504 @@ mod tests {
             .expect("bank 100 snapshot remains fresh after newer Clock writes");
         assert_eq!(receipt.checked_keys, 1);
         assert_eq!(receipt.exempt_sysvar_keys, 1);
+    }
+
+    fn make_c6_c7_bootstrap_inputs(limits: Limits, g1_data: Vec<u8>) -> PublicationInputs {
+        let mut ev = make_bootstrap_inputs(limits);
+        ev.manifest[0].max_data_len = 16384;
+        ev.accounts[0].record.data_len = g1_data.len() as u64;
+        ev.accounts[0].record.data_sha256 = raw_sha256(&g1_data);
+        ev.accounts[0].data = g1_data;
+
+        // Use 2 non-trivial baseline batches so batch-index, record, and payload checks are exercised.
+        let req0 =
+            br#"{"jsonrpc":"2.0","id":1,"method":"getMultipleAccounts","params":[["k0","k1"]]}"#
+                .to_vec();
+        let resp0 =
+            br#"{"jsonrpc":"2.0","id":1,"result":{"context":{"slot":99},"value":[null,null]}}"#
+                .to_vec();
+        let req1 =
+            br#"{"jsonrpc":"2.0","id":2,"method":"getMultipleAccounts","params":[["clock"]]}"#
+                .to_vec();
+        let resp1 =
+            br#"{"jsonrpc":"2.0","id":2,"result":{"context":{"slot":99},"value":[{}]}}"#.to_vec();
+        ev.baselines = vec![
+            OwnedBaselineBatch {
+                record: BaselineBatchRecord {
+                    batch_id: 0,
+                    context_slot: 99,
+                    resolved_bank_id: 99,
+                    first_key_index: 0,
+                    key_count: 2,
+                    request_offset: 0,
+                    request_len: req0.len() as u64,
+                    response_offset: 0,
+                    response_len: resp0.len() as u64,
+                    request_sha256: raw_sha256(&req0),
+                    response_sha256: raw_sha256(&resp0),
+                },
+                raw_request: req0,
+                raw_response: resp0,
+            },
+            OwnedBaselineBatch {
+                record: BaselineBatchRecord {
+                    batch_id: 1,
+                    context_slot: 99,
+                    resolved_bank_id: 99,
+                    first_key_index: 2,
+                    key_count: 1,
+                    request_offset: 0,
+                    request_len: req1.len() as u64,
+                    response_offset: 0,
+                    response_len: resp1.len() as u64,
+                    request_sha256: raw_sha256(&req1),
+                    response_sha256: raw_sha256(&resp1),
+                },
+                raw_request: req1,
+                raw_response: resp1,
+            },
+        ];
+
+        let bank_100 = ev.bank;
+        let clock_100 = ev.accounts[2].clone();
+        let delta_100 = vec![clock_100.clone()];
+        let events_100 = compute_account_events_digest(&[(1002, 1_002_000, clock_100)])
+            .expect("events_100 digest");
+        let tx_empty = hash_transactions(&[]).expect("empty tx digest");
+        let ent_empty = hash_entries(&[]).expect("empty entries digest");
+        let facts = CompletionFacts {
+            kind: CompletionKind::BootstrapRoot,
+            account_fence_seq: 1003,
+            signed_callbacks: 0,
+            null_callbacks: 1,
+            expected_transactions: 0,
+            observed_transactions: 0,
+            expected_entries: 0,
+            observed_entries: 0,
+            first_account_seq: 1002,
+            last_account_seq: 1002,
+            duplicate_account_callbacks: 0,
+            parent_publication_id: [0u8; 32],
+            account_events_digest: events_100,
+            transactions_digest: tx_empty,
+            entries_digest: ent_empty,
+            first_account_mono_ns: 1_002_000,
+            last_account_mono_ns: 1_002_000,
+            seal_mono_ns: 1_004_001,
+        };
+        ev.completion = VerifiedCompletion::verify(
+            &facts,
+            &bank_100,
+            &ev.manifest,
+            &ev.key_counts,
+            &delta_100,
+            &ev.limits,
+        )
+        .expect("reverify bootstrap completion with 8192 max_data_len");
+        ev
+    }
+
+    fn make_c6_c7_descendant_inputs(
+        boot: &PublicationInputs,
+        generation: u64,
+        slot: u64,
+        parent_publication_id: [u8; 32],
+        g1_data: Vec<u8>,
+    ) -> PublicationInputs {
+        let bank = make_bank(slot);
+        let g1_seq = slot * 10 + 2;
+        let clock_seq = slot * 10 + 3;
+        let mut g1_acc = boot.accounts[0].clone();
+        g1_acc.record.data_len = g1_data.len() as u64;
+        g1_acc.record.data_sha256 = raw_sha256(&g1_data);
+        g1_acc.record.last_write_slot = slot;
+        g1_acc.record.last_write_bank_id = slot;
+        g1_acc.record.write_version = slot;
+        g1_acc.record.covered_observed_seq = g1_seq;
+        g1_acc.data = g1_data;
+
+        let g2_acc = boot.accounts[1].clone();
+        let mut clock_acc = make_clock_acc(slot);
+        clock_acc.record.covered_observed_seq = clock_seq;
+
+        let kc = vec![
+            KeyCountRecord {
+                key: g1_acc.record.key,
+                admitted: 1,
+                retained: 1,
+                last_ingress_seq: g1_seq,
+                selected_write_version: slot,
+            },
+            KeyCountRecord {
+                key: g2_acc.record.key,
+                admitted: 0,
+                retained: 0,
+                last_ingress_seq: 0,
+                selected_write_version: 0,
+            },
+            KeyCountRecord {
+                key: CLOCK_SYSVAR_KEY,
+                admitted: 1,
+                retained: 1,
+                last_ingress_seq: clock_seq,
+                selected_write_version: slot,
+            },
+        ];
+        let delta = vec![g1_acc.clone(), clock_acc.clone()];
+        let events_digest = compute_account_events_digest(&[
+            (g1_seq, g1_seq * 1000, g1_acc.clone()),
+            (clock_seq, clock_seq * 1000, clock_acc.clone()),
+        ])
+        .expect("descendant events digest");
+        let tx_empty = hash_transactions(&[]).expect("empty tx digest");
+        let ent_empty = hash_entries(&[]).expect("empty entries digest");
+        let facts = CompletionFacts {
+            kind: CompletionKind::Descendant,
+            account_fence_seq: clock_seq + 1,
+            signed_callbacks: 0,
+            null_callbacks: 2,
+            expected_transactions: 0,
+            observed_transactions: 0,
+            expected_entries: 0,
+            observed_entries: 0,
+            first_account_seq: g1_seq,
+            last_account_seq: clock_seq,
+            duplicate_account_callbacks: 0,
+            parent_publication_id,
+            account_events_digest: events_digest,
+            transactions_digest: tx_empty,
+            entries_digest: ent_empty,
+            first_account_mono_ns: g1_seq * 1000,
+            last_account_mono_ns: clock_seq * 1000,
+            seal_mono_ns: (clock_seq + 2) * 1000,
+        };
+        let verified_completion =
+            VerifiedCompletion::verify(&facts, &bank, &boot.manifest, &kc, &delta, &boot.limits)
+                .expect("verify descendant completion");
+
+        PublicationInputs {
+            generation,
+            source: boot.source,
+            coverage_epoch: boot.coverage_epoch,
+            activation_slot_exclusive: boot.activation_slot_exclusive,
+            activation_seq: boot.activation_seq,
+            registration_request_id: boot.registration_request_id,
+            coverage_flags: boot.coverage_flags,
+            anchor_slot: boot.anchor_slot,
+            anchor_bank_id: boot.anchor_bank_id,
+            anchor_last_blockhash: boot.anchor_last_blockhash,
+            limits: boot.limits,
+            bank,
+            completion: verified_completion,
+            manifest: boot.manifest.clone(),
+            accounts: vec![g1_acc, g2_acc, clock_acc],
+            key_counts: kc,
+            baselines: boot.baselines.clone(),
+            path_proof: None,
+            published_mono_ns: (clock_seq + 3) * 1000,
+            publish_ingress_high_seq: clock_seq + 2,
+            revocation_epoch: boot.revocation_epoch,
+        }
+    }
+
+    fn reseal_body_and_header_sha(buf: &mut [u8]) {
+        use crate::publication::codec::compute_header_sha256;
+        use crate::publication::layout::GEN_HEADER_LEN;
+        let body_sha = raw_sha256(&buf[GEN_HEADER_LEN..]);
+        buf[160..192].copy_from_slice(&body_sha);
+        let hdr_sha = compute_header_sha256(&buf[..GEN_HEADER_LEN]);
+        buf[192..224].copy_from_slice(&hdr_sha);
+    }
+
+    #[rstest]
+    fn c6_reader_baseline_cache_requires_exact_bytes() {
+        use crate::publication::codec::PublicationCodec;
+        use crate::publication::layout::BASELINE_STRIDE;
+
+        let limits = Limits::hard_limits();
+        let boot = make_c6_c7_bootstrap_inputs(limits, vec![0x11; 16]);
+        let boot_pub = VerifiedPublication::verify(boot.clone()).expect("verify gen 1");
+        let (gen1_bytes, boot_page) = boot_pub.into_parts();
+        let gen1_pub_id = boot_page.identity().publication_id;
+        let gen1_bl0_req_off = boot_page.baselines()[0].record.request_offset;
+
+        let gen2_inputs =
+            make_c6_c7_descendant_inputs(&boot, 2, 101, gen1_pub_id, vec![0x22; 4096]);
+        let gen2_pub = VerifiedPublication::verify(gen2_inputs.clone()).expect("verify gen 2");
+        let (gen2_bytes, gen2_page) = gen2_pub.into_parts();
+        let gen2_pub_id = gen2_page.identity().publication_id;
+        let gen2_bl_table_off = gen2_page.header().baseline_offset as usize;
+        let gen2_bl0_req_off = gen2_page.baselines()[0].record.request_offset;
+        let gen2_bl1_resp_off = gen2_page.baselines()[1].record.response_offset;
+        assert_ne!(
+            gen1_bl0_req_off, gen2_bl0_req_off,
+            "growing account 0 must relocate baseline offsets between gen 1 and gen 2"
+        );
+
+        // 1. Direct codec warm-cache verification + resealed tamper rejection:
+        // Cold decode gen 1 -> builds VerifiedReaderBaselines.
+        let (_parts1, opt_cache) =
+            PublicationCodec::decode_for_snapshot(&gen1_bytes, None, usize::MAX)
+                .expect("cold decode gen 1");
+        let warm_cache = opt_cache.expect("cold decode must produce reader baseline cache");
+
+        // Warm decode gen 2 (relocated baseline offsets) -> succeeds without rebuilding cache.
+        let (parts2, opt_cache2) =
+            PublicationCodec::decode_for_snapshot(&gen2_bytes, Some(&warm_cache), 0)
+                .expect("warm decode gen 2 with relocated offsets must succeed");
+        assert!(opt_cache2.is_none());
+        assert_eq!(parts2.identity.generation, 2);
+
+        // Case 1a: tamper batch 0 raw_request byte AND reseal body/header SHA -> rejected!
+        let mut tampered_req = gen2_bytes.clone();
+        tampered_req[gen2_bl0_req_off as usize] ^= 0xff;
+        reseal_body_and_header_sha(&mut tampered_req);
+        let err = PublicationCodec::decode_for_snapshot(&tampered_req, Some(&warm_cache), 0)
+            .expect_err("tampered baseline request must be rejected with warm cache");
+        assert!(matches!(err, PublicationError::DigestMismatch { section: "baseline_request" }));
+
+        // Case 1b: tamper batch 1 raw_response byte AND reseal body/header SHA -> rejected!
+        let mut tampered_resp = gen2_bytes.clone();
+        tampered_resp[gen2_bl1_resp_off as usize] ^= 0xff;
+        reseal_body_and_header_sha(&mut tampered_resp);
+        let err = PublicationCodec::decode_for_snapshot(&tampered_resp, Some(&warm_cache), 0)
+            .expect_err("tampered baseline response must be rejected with warm cache");
+        assert!(matches!(err, PublicationError::DigestMismatch { section: "baseline_response" }));
+
+        // Case 1c: tamper Baseline128 resolved_bank_id (offset 16..24 in entry 0) + reseal -> rejected!
+        let mut tampered_rec = gen2_bytes.clone();
+        tampered_rec[gen2_bl_table_off + 16] ^= 0x01;
+        reseal_body_and_header_sha(&mut tampered_rec);
+        let err = PublicationCodec::decode_for_snapshot(&tampered_rec, Some(&warm_cache), 0)
+            .expect_err("tampered Baseline128 record field must be rejected with warm cache");
+        assert!(matches!(err, PublicationError::DigestMismatch { section: "baselines" }));
+
+        // Case 1d: tamper Baseline128 request_offset (offset 32..40 in entry 0) + reseal -> rejected!
+        let mut tampered_off = gen2_bytes.clone();
+        let bad_off = (gen2_bl0_req_off + 8).to_le_bytes();
+        tampered_off[gen2_bl_table_off + 32..gen2_bl_table_off + 40].copy_from_slice(&bad_off);
+        reseal_body_and_header_sha(&mut tampered_off);
+        let err = PublicationCodec::decode_for_snapshot(&tampered_off, Some(&warm_cache), 0)
+            .expect_err("tampered Baseline128 offset must be rejected with warm cache");
+        assert!(matches!(err, PublicationError::InvalidOffset { section: "baseline_request", .. }));
+
+        // Case 1e: tamper non-zero alignment padding byte right before batch 1 request + reseal -> rejected!
+        let gen2_bl0_resp_end = (gen2_page.baselines()[0].record.response_offset
+            + gen2_page.baselines()[0].record.response_len)
+            as usize;
+        let gen2_bl1_req_off = gen2_page.baselines()[1].record.request_offset as usize;
+        assert!(
+            gen2_bl1_req_off > gen2_bl0_resp_end,
+            "must have alignment gap between batch 0 and 1"
+        );
+        let mut tampered_pad = gen2_bytes.clone();
+        tampered_pad[gen2_bl0_resp_end] = 0x5a;
+        reseal_body_and_header_sha(&mut tampered_pad);
+        let err = PublicationCodec::decode_for_snapshot(&tampered_pad, Some(&warm_cache), 0)
+            .expect_err("non-zero padding before baseline slice must be rejected with warm cache");
+        assert!(matches!(err, PublicationError::NonZeroPadding { .. }));
+        let _ = BASELINE_STRIDE;
+
+        // 2. End-to-end PublicationClient warm cache + fault injection + disconnect cleanup:
+        let (_sandbox, writer, client, manifest) = setup_writer_and_client("c6warm", boot.clone());
+        let snap1 = client.acquire_latest(&manifest).expect("cold acquire gen 1");
+        assert_eq!(snap1.identity().generation, 1);
+        assert!(client.has_warm_baseline_cache_for_test(), "gen 1 must warm reader baseline cache");
+        let (_, _, _, cache_bytes_1) = client.reader_budget_snapshot_for_test();
+        assert!(cache_bytes_1 > 0);
+
+        // Publish gen 2 (relocated offsets) and acquire on warm cache.
+        sync_watermarks(&writer, &gen2_inputs);
+        writer.publish(prepare_inputs(gen2_inputs)).expect("publish gen 2");
+        let snap2 = client.acquire_latest(&manifest).expect("warm acquire gen 2");
+        assert_eq!(snap2.identity().generation, 2);
+        assert!(client.has_warm_baseline_cache_for_test());
+        drop(snap1);
+        drop(snap2);
+
+        // Publish gen 3, corrupt cached raw_request byte -> must fail closed (never silently pass).
+        let gen3_inputs = make_c6_c7_descendant_inputs(&boot, 3, 102, gen2_pub_id, vec![0x33; 64]);
+        sync_watermarks(&writer, &gen3_inputs);
+        writer.publish(prepare_inputs(gen3_inputs)).expect("publish gen 3");
+        client.corrupt_baseline_cache_request_for_test(0, 0);
+        let err = client
+            .acquire_latest(&manifest)
+            .expect_err("corrupted cached baseline request must fail closed");
+        assert!(
+            matches!(err, PublicationError::DigestMismatch { section: "baseline_request" }),
+            "unexpected error for corrupted cached request: {err:?}"
+        );
+        assert!(
+            !client.has_warm_baseline_cache_for_test(),
+            "decode failure must clear suspect baseline cache"
+        );
+        let (_, reserved_after_err, _, cache_after_err) = client.reader_budget_snapshot_for_test();
+        assert_eq!(reserved_after_err, 0);
+        assert_eq!(cache_after_err, 0);
+
+        // Re-acquiring valid gen 3 rebuilds the warm cache; corrupting cached Baseline128 header
+        // must also fail closed.
+        let snap3 = client.acquire_latest(&manifest).expect("cold re-acquire gen 3");
+        assert_eq!(snap3.identity().generation, 3);
+        assert!(client.has_warm_baseline_cache_for_test());
+        drop(snap3);
+
+        client.corrupt_baseline_cache_record_for_test(0, 16);
+        let err = client
+            .acquire_latest(&manifest)
+            .expect_err("corrupted cached Baseline128 record must fail closed");
+        assert!(
+            matches!(err, PublicationError::DigestMismatch { section: "baselines" }),
+            "unexpected error for corrupted cached record: {err:?}"
+        );
+        assert!(!client.has_warm_baseline_cache_for_test());
+
+        // Disconnect clears all cached state and refunds cache + scratch bytes to 0.
+        let snap3_again =
+            client.acquire_latest(&manifest).expect("re-warm cache before disconnect");
+        assert!(client.has_warm_baseline_cache_for_test());
+        drop(snap3_again);
+        client.disconnect().expect("disconnect client");
+        assert!(!client.has_warm_baseline_cache_for_test());
+        let (_, reserved_disc, idle_disc, cache_disc) = client.reader_budget_snapshot_for_test();
+        assert_eq!(reserved_disc, 0);
+        assert_eq!(idle_disc, 0);
+        assert_eq!(cache_disc, 0);
+    }
+
+    #[rstest]
+    fn c7_reader_reuses_unborrowed_scratch_and_enforces_budget() {
+        let limits = Limits::hard_limits();
+        let boot = make_c6_c7_bootstrap_inputs(limits, vec![0x11; 16]);
+        let boot_pub = VerifiedPublication::verify(boot.clone()).expect("verify gen 1");
+        let gen1_pub_id = boot_pub.validated().identity().publication_id;
+        let gen1_file_len = boot_pub.validated().file_len() as usize;
+
+        let gen2_inputs =
+            make_c6_c7_descendant_inputs(&boot, 2, 101, gen1_pub_id, vec![0x22; 12288]);
+        let gen2_pub = VerifiedPublication::verify(gen2_inputs.clone()).expect("verify gen 2");
+        let gen2_pub_id = gen2_pub.validated().identity().publication_id;
+        let gen2_file_len = gen2_pub.validated().file_len() as usize;
+        assert!(gen2_file_len > gen1_file_len, "gen 2 must be larger than gen 1");
+
+        let gen3_inputs = make_c6_c7_descendant_inputs(&boot, 3, 102, gen2_pub_id, vec![0x33; 32]);
+        let gen3_pub = VerifiedPublication::verify(gen3_inputs.clone()).expect("verify gen 3");
+        let gen3_file_len = gen3_pub.validated().file_len() as usize;
+        assert!(gen3_file_len < gen2_file_len, "gen 3 must be smaller than gen 2");
+
+        let sandbox = ReaderSandbox::new("c7reuse");
+        let socket_path = sandbox.path().join("c.sock");
+        let writer = PublicationWriter::create(PublicationWriterConfig {
+            data_root: sandbox.path().join("d"),
+            socket_path: socket_path.clone(),
+            source: boot.source,
+            limits: boot.limits,
+            coverage_epoch: boot.coverage_epoch,
+            manifest: boot.manifest.clone(),
+            consumer_uid: current_euid(),
+            initial_heartbeat_mono_ns: monotonic_now_ns().expect("monotonic clock"),
+        })
+        .expect("create writer");
+        sync_watermarks(&writer, &boot);
+        let manifest = LsManifest::new(boot.manifest.clone(), &boot.limits).expect("manifest");
+        writer.publish(prepare_inputs(boot.clone())).expect("publish gen 1");
+
+        let mut cfg = PublicationClientConfig::with_defaults(
+            writer.coverage_dir().to_path_buf(),
+            socket_path,
+            boot.source.source_uuid,
+            boot.source.os_boot_id,
+            boot.coverage_epoch,
+        );
+        cfg.max_retained_snapshots = 4;
+        let client = PublicationClient::connect(cfg).expect("connect client");
+        let max_bytes = client.config.max_retained_snapshot_bytes;
+
+        // Gen 1: parks idle scratch and warms baseline cache.
+        let snap1 = client.acquire_latest(&manifest).expect("acquire gen 1");
+        let (live1, res1, idle1, cache1) = client.reader_budget_snapshot_for_test();
+        assert_eq!(live1, gen1_file_len);
+        assert_eq!(res1, 0);
+        assert!(idle1 >= gen1_file_len, "gen 1 must park reusable scratch buffer");
+        assert!(cache1 > 0);
+        assert!(live1 + res1 + idle1 + cache1 <= max_bytes);
+
+        // Gen 2 (larger): replaces undersized scratch cleanly; snap1 account data remains intact.
+        sync_watermarks(&writer, &gen2_inputs);
+        writer.publish(prepare_inputs(gen2_inputs)).expect("publish gen 2");
+        let snap2 = client.acquire_latest(&manifest).expect("acquire gen 2");
+        let (live2, res2, idle2, cache2) = client.reader_budget_snapshot_for_test();
+        assert_eq!(live2, gen1_file_len + gen2_file_len);
+        assert_eq!(res2, 0);
+        assert!(idle2 >= gen2_file_len, "gen 2 must grow parked scratch capacity");
+        assert_eq!(cache2, cache1, "baseline cache remains warm across gen 2");
+        assert!(live2 + res2 + idle2 + cache2 <= max_bytes);
+
+        // Gen 3 (smaller): reuses gen 2 parked scratch capacity without reallocating or aliasing snap2.
+        sync_watermarks(&writer, &gen3_inputs);
+        writer.publish(prepare_inputs(gen3_inputs)).expect("publish gen 3");
+        let snap3 = client.acquire_latest(&manifest).expect("acquire gen 3");
+        let (live3, res3, idle3, cache3) = client.reader_budget_snapshot_for_test();
+        assert_eq!(live3, gen1_file_len + gen2_file_len + gen3_file_len);
+        assert_eq!(res3, 0);
+        assert_eq!(idle3, idle2, "smaller gen 3 must reuse existing parked scratch capacity");
+        assert_eq!(cache3, cache1);
+        assert!(live3 + res3 + idle3 + cache3 <= max_bytes);
+
+        // Verify zero cross-generation aliasing in retained snapshots.
+        match snap1.account(&[0x01u8; 32]).expect("snap1 g1") {
+            FrozenAccountRef::Present(acc) => assert_eq!(acc.data, vec![0x11; 16].as_slice()),
+            FrozenAccountRef::Absent(_) => panic!("snap1 g1 must be Present"),
+        }
+        match snap2.account(&[0x01u8; 32]).expect("snap2 g1") {
+            FrozenAccountRef::Present(acc) => assert_eq!(acc.data, vec![0x22; 12288].as_slice()),
+            FrozenAccountRef::Absent(_) => panic!("snap2 g1 must be Present"),
+        }
+        match snap3.account(&[0x01u8; 32]).expect("snap3 g1") {
+            FrozenAccountRef::Present(acc) => assert_eq!(acc.data, vec![0x33; 32].as_slice()),
+            FrozenAccountRef::Absent(_) => panic!("snap3 g1 must be Present"),
+        }
+
+        // Dropping all snapshots leaves live == 0 and reserved == 0 while bounded cache/scratch stay within cap.
+        drop(snap1);
+        drop(snap2);
+        drop(snap3);
+        let (live_after, res_after, idle_after, cache_after) =
+            client.reader_budget_snapshot_for_test();
+        assert_eq!(live_after, 0);
+        assert_eq!(res_after, 0);
+        assert_eq!(idle_after, idle2);
+        assert_eq!(cache_after, cache1);
+
+        // Tight-budget eviction: allow 2 snapshots of gen3_file_len + cache_bytes so gen3 #1 warms
+        // cache + parks scratch, then gen3 #2 evicts/reuses to fit strictly inside tight_cap.
+        let tight_cap = gen3_file_len * 2;
+        let mut tight_cfg = PublicationClientConfig::with_defaults(
+            writer.coverage_dir().to_path_buf(),
+            client.config.socket_path.clone(),
+            boot.source.source_uuid,
+            boot.source.os_boot_id,
+            boot.coverage_epoch,
+        );
+        tight_cfg.max_retained_snapshots = 4;
+        tight_cfg.max_retained_snapshot_bytes = tight_cap;
+        let tight_client = PublicationClient::connect(tight_cfg).expect("connect tight client");
+        let t1 = tight_client.acquire_latest(&manifest).expect("tight acquire #1");
+        let t2 = tight_client.acquire_latest(&manifest).expect("tight acquire #2");
+        let (tl, tr, ti, tc) = tight_client.reader_budget_snapshot_for_test();
+        assert_eq!(tl, gen3_file_len * 2);
+        assert_eq!(tr, 0);
+        assert!(tl + tr + ti + tc <= tight_cap, "tight client must never exceed max_bytes");
+        let t3_err = tight_client
+            .acquire_latest(&manifest)
+            .expect_err("3rd tight snapshot must fail with ResourceLimit");
+        assert!(matches!(
+            t3_err,
+            PublicationError::ResourceLimit { resource: "reader_retained_snapshot_bytes", .. }
+        ));
+        let (_, tr_err, _, _) = tight_client.reader_budget_snapshot_for_test();
+        assert_eq!(tr_err, 0, "rejected acquire must refund reserved_bytes");
+        drop(t1);
+        drop(t2);
     }
 }

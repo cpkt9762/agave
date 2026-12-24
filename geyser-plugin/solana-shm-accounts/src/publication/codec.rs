@@ -1098,12 +1098,123 @@ impl ValidatedPage {
     }
 }
 
+/// Reader-owned verified baseline cache for one `(source, coverage_epoch)` (C6).
+///
+/// Built exclusively inside [`PublicationCodec::decode_for_snapshot`] after full baseline
+/// verification on a cold acquire, and installed into `PublicationClient` only after pin ACK
+/// and live control verification succeed. Every subsequent generation proves exact byte
+/// equality of all zero-offset `Baseline128` records and raw request/response payloads against
+/// this cache while still verifying every absolute offset, padding gap, and full page body SHA.
+#[derive(Debug)]
+pub(crate) struct VerifiedReaderBaselines {
+    epoch_key: EpochKey,
+    coverage: CoverageRecord,
+    total_raw_bytes: u64,
+    batches: Vec<VerifiedReaderBaselineEntry>,
+    capacity_bytes: usize,
+}
+
+#[derive(Debug)]
+struct VerifiedReaderBaselineEntry {
+    encoded_zero_offsets: [u8; BASELINE_STRIDE],
+    raw_request: Vec<u8>,
+    raw_response: Vec<u8>,
+}
+
+impl VerifiedReaderBaselines {
+    #[must_use]
+    pub(crate) const fn capacity_bytes(&self) -> usize {
+        self.capacity_bytes
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) fn corrupt_request_byte_for_test(&mut self, batch_idx: usize, byte_idx: usize) {
+        if let Some(entry) = self.batches.get_mut(batch_idx)
+            && byte_idx < entry.raw_request.len()
+        {
+            entry.raw_request[byte_idx] ^= 0xff;
+        }
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) fn corrupt_record_hint_for_test(&mut self, batch_idx: usize, byte_idx: usize) {
+        if let Some(entry) = self.batches.get_mut(batch_idx)
+            && byte_idx < BASELINE_STRIDE
+        {
+            entry.encoded_zero_offsets[byte_idx] ^= 0xff;
+        }
+    }
+}
+
+/// Snapshot-only validated parts produced by [`PublicationCodec::decode_for_snapshot`] (C7).
+#[derive(Debug)]
+pub(crate) struct VerifiedSnapshotParts {
+    pub(crate) identity: PublicationIdentity,
+    pub(crate) publication: PublicationRecord,
+    pub(crate) source: SourceRecord,
+    pub(crate) coverage: CoverageRecord,
+    pub(crate) bank: BankRecord,
+    pub(crate) completion: CompletionRecord,
+    pub(crate) clock: FrozenClock,
+    pub(crate) file_len: u64,
+    pub(crate) manifest: Vec<ManifestEntry>,
+    pub(crate) accounts: Vec<OwnedAccountRecord>,
+}
+
+enum DecodeTarget<'a> {
+    FullPage,
+    Snapshot { cached_baselines: Option<&'a VerifiedReaderBaselines>, max_cache_bytes: usize },
+}
+
+enum DecodeResult {
+    FullPage(ValidatedPage),
+    Snapshot { parts: VerifiedSnapshotParts, candidate_baselines: Option<VerifiedReaderBaselines> },
+}
+
 /// Stateless, zero-I/O codec for `lsb-shm-v2.0` binary records and full generation pages.
 pub struct PublicationCodec;
 
 impl PublicationCodec {
     /// Strictly decodes and validates a full `lsb-shm-v2.0` generation page.
     pub fn decode(bytes: &[u8]) -> Result<ValidatedPage, PublicationError> {
+        match Self::decode_inner(bytes, DecodeTarget::FullPage)? {
+            DecodeResult::FullPage(page) => Ok(page),
+            DecodeResult::Snapshot { .. } => {
+                Err(PublicationError::InvalidHeaderField { field: "decode_mode" })
+            }
+        }
+    }
+
+    /// Strictly validates a generation page for [`crate::publication::reader::PublicationClient`]
+    /// without materializing unused baseline `Vec`s on warm cache hits (C6/C7).
+    ///
+    /// Always computes and verifies `header_sha256`, `body_sha256`, every `Account256` + raw
+    /// `data_sha256`, streaming `account_map_digest`, Clock, `KeyCount64`, `PathProof`, and all
+    /// `Publication256` bindings. On a warm `cached_baselines`, proves exact byte equality of
+    /// every `Baseline128_zero_offsets`, `raw_request`, and `raw_response` plus frozen
+    /// `EpochKey` and `CoverageRecord` (never falling back silently on mismatch).
+    pub(crate) fn decode_for_snapshot(
+        bytes: &[u8],
+        cached_baselines: Option<&VerifiedReaderBaselines>,
+        max_cache_bytes: usize,
+    ) -> Result<(VerifiedSnapshotParts, Option<VerifiedReaderBaselines>), PublicationError> {
+        match Self::decode_inner(
+            bytes,
+            DecodeTarget::Snapshot { cached_baselines, max_cache_bytes },
+        )? {
+            DecodeResult::Snapshot { parts, candidate_baselines } => {
+                Ok((parts, candidate_baselines))
+            }
+            DecodeResult::FullPage(_) => {
+                Err(PublicationError::InvalidHeaderField { field: "decode_mode" })
+            }
+        }
+    }
+
+    fn decode_inner(
+        bytes: &[u8],
+        target: DecodeTarget<'_>,
+    ) -> Result<DecodeResult, PublicationError> {
         if bytes.len() < GEN_HEADER_LEN {
             return Err(PublicationError::TruncatedInput {
                 expected: GEN_HEADER_LEN,
@@ -1114,7 +1225,7 @@ impl PublicationCodec {
         let header = decode_header(&bytes[..GEN_HEADER_LEN])?;
         validate_header_layout(&header, bytes.len())?;
 
-        // Verify header digest first, then body digest.
+        // Verify header digest first, then body digest (NEVER skipped on cache hit).
         let expected_header_sha = compute_header_sha256(&bytes[..GEN_HEADER_LEN]);
         if header.header_sha256 != expected_header_sha {
             return Err(PublicationError::DigestMismatch { section: "header" });
@@ -1332,103 +1443,235 @@ impl PublicationCodec {
             .checked_mul(BASELINE_STRIDE as u64)
             .ok_or(PublicationError::ArithmeticOverflow { context: "baseline_table_len" })?;
         let base_slice = slice_range(bytes, header.baseline_offset, base_len, "baselines")?;
-        let mut baselines = Vec::new();
-        baselines.try_reserve_exact(baseline_count).map_err(|_| {
-            PublicationError::ResourceLimit {
-                resource: "baselines_alloc",
-                current: baseline_count as u64,
-                limit: key_count as u64,
-            }
-        })?;
         let mut expected_first_key: u32 = 0;
         let mut total_baseline_raw: u64 = 0;
 
-        for i in 0..baseline_count {
-            let entry_slice = &base_slice[i * BASELINE_STRIDE..(i + 1) * BASELINE_STRIDE];
-            let record = decode_baseline_record(entry_slice)?;
-            if record.batch_id != i as u64 {
-                return Err(PublicationError::InvalidBaselineRecord {
-                    reason: "batch_id must be contiguous starting at 0",
-                });
-            }
-            if record.first_key_index != expected_first_key || record.key_count == 0 {
-                return Err(PublicationError::InvalidBaselineRecord {
-                    reason: "baseline batch key range must be contiguous and non-empty",
-                });
-            }
-            expected_first_key = expected_first_key
-                .checked_add(record.key_count)
-                .ok_or(PublicationError::ArithmeticOverflow { context: "baseline_key_coverage" })?;
-            if record.context_slot <= coverage.activation_slot_exclusive
-                || record.context_slot > coverage.anchor_slot
-            {
-                return Err(PublicationError::InvalidBaselineRecord {
-                    reason: "baseline context_slot outside (activation_slot_exclusive, anchor_slot]",
-                });
-            }
-            if record.request_len == 0 || record.response_len == 0 {
-                return Err(PublicationError::InvalidBaselineRecord {
-                    reason: "baseline raw request and response must be non-empty",
-                });
-            }
+        let mut full_baselines: Vec<OwnedBaselineBatch> = Vec::new();
+        let mut candidate_baselines: Option<VerifiedReaderBaselines> = None;
 
-            let raw_req = take_canonical_blob_slice(
-                bytes,
-                &mut cursor,
-                blob_start,
-                blob_end,
-                record.request_offset,
-                record.request_len,
-                "baseline_request",
-            )?;
-            if raw_sha256(raw_req) != record.request_sha256 {
-                return Err(PublicationError::DigestMismatch { section: "baseline_request" });
+        match target {
+            DecodeTarget::FullPage => {
+                full_baselines.try_reserve_exact(baseline_count).map_err(|_| {
+                    PublicationError::ResourceLimit {
+                        resource: "baselines_alloc",
+                        current: baseline_count as u64,
+                        limit: key_count as u64,
+                    }
+                })?;
+                for i in 0..baseline_count {
+                    let entry_slice = &base_slice[i * BASELINE_STRIDE..(i + 1) * BASELINE_STRIDE];
+                    let record = decode_baseline_record(entry_slice)?;
+                    let (raw_req, raw_resp) = validate_baseline_entry_and_slices(
+                        bytes,
+                        &mut cursor,
+                        blob_start,
+                        blob_end,
+                        i,
+                        &record,
+                        &coverage,
+                        &limits,
+                        &mut expected_first_key,
+                        &mut total_baseline_raw,
+                    )?;
+                    if raw_sha256(raw_req) != record.request_sha256 {
+                        return Err(PublicationError::DigestMismatch {
+                            section: "baseline_request",
+                        });
+                    }
+                    if raw_sha256(raw_resp) != record.response_sha256 {
+                        return Err(PublicationError::DigestMismatch {
+                            section: "baseline_response",
+                        });
+                    }
+                    full_baselines.push(OwnedBaselineBatch {
+                        record,
+                        raw_request: raw_req.to_vec(),
+                        raw_response: raw_resp.to_vec(),
+                    });
+                }
+                if expected_first_key != header.key_count {
+                    return Err(PublicationError::InvalidBaselineRecord {
+                        reason: "baseline batches do not cover exact manifest key set",
+                    });
+                }
+                let calc_baseline_digest = compute_baselines_digest(&full_baselines)?;
+                if coverage.baseline_digest != calc_baseline_digest {
+                    return Err(PublicationError::DigestMismatch { section: "baselines" });
+                }
             }
-
-            let raw_resp = take_canonical_blob_slice(
-                bytes,
-                &mut cursor,
-                blob_start,
-                blob_end,
-                record.response_offset,
-                record.response_len,
-                "baseline_response",
-            )?;
-            if raw_sha256(raw_resp) != record.response_sha256 {
-                return Err(PublicationError::DigestMismatch { section: "baseline_response" });
+            DecodeTarget::Snapshot { cached_baselines: Some(cache), .. } => {
+                // C6 warm cache: prove frozen EpochKey, CoverageRecord, and exact byte equality
+                // of every Baseline128_zero_offsets + raw request + raw response. Never silently
+                // falls back to re-hashing on mismatch.
+                let cur_epoch_key = EpochKey::from_records(&source, &limits, &coverage);
+                cur_epoch_key.check_matches(&cache.epoch_key)?;
+                if coverage != cache.coverage || baseline_count != cache.batches.len() {
+                    return Err(PublicationError::DigestMismatch { section: "baselines" });
+                }
+                for (i, cached_entry) in cache.batches.iter().enumerate() {
+                    let entry_slice = &base_slice[i * BASELINE_STRIDE..(i + 1) * BASELINE_STRIDE];
+                    let record = decode_baseline_record(entry_slice)?;
+                    let (raw_req, raw_resp) = validate_baseline_entry_and_slices(
+                        bytes,
+                        &mut cursor,
+                        blob_start,
+                        blob_end,
+                        i,
+                        &record,
+                        &coverage,
+                        &limits,
+                        &mut expected_first_key,
+                        &mut total_baseline_raw,
+                    )?;
+                    let mut zeroed = record;
+                    zeroed.request_offset = 0;
+                    zeroed.response_offset = 0;
+                    if encode_baseline_record(&zeroed) != cached_entry.encoded_zero_offsets {
+                        return Err(PublicationError::DigestMismatch { section: "baselines" });
+                    }
+                    if raw_req != cached_entry.raw_request.as_slice() {
+                        return Err(PublicationError::DigestMismatch {
+                            section: "baseline_request",
+                        });
+                    }
+                    if raw_resp != cached_entry.raw_response.as_slice() {
+                        return Err(PublicationError::DigestMismatch {
+                            section: "baseline_response",
+                        });
+                    }
+                }
+                if expected_first_key != header.key_count
+                    || total_baseline_raw != cache.total_raw_bytes
+                {
+                    return Err(PublicationError::InvalidBaselineRecord {
+                        reason: "baseline batches do not cover exact manifest key set",
+                    });
+                }
             }
+            DecodeTarget::Snapshot { cached_baselines: None, max_cache_bytes } => {
+                // C6/C7 cold acquire: full baseline validation over borrowed slices, building the
+                // candidate reader baseline cache only if it fits within `max_cache_bytes`.
+                let mut records = Vec::new();
+                records.try_reserve_exact(baseline_count).map_err(|_| {
+                    PublicationError::ResourceLimit {
+                        resource: "baselines_alloc",
+                        current: baseline_count as u64,
+                        limit: key_count as u64,
+                    }
+                })?;
+                let mut slice_pairs: Vec<(&[u8], &[u8])> = Vec::new();
+                slice_pairs.try_reserve_exact(baseline_count).map_err(|_| {
+                    PublicationError::ResourceLimit {
+                        resource: "baselines_alloc",
+                        current: baseline_count as u64,
+                        limit: key_count as u64,
+                    }
+                })?;
 
-            let batch_raw = record
-                .request_len
-                .checked_add(record.response_len)
-                .ok_or(PublicationError::ArithmeticOverflow { context: "baseline_raw_bytes" })?;
-            total_baseline_raw = total_baseline_raw
-                .checked_add(batch_raw)
-                .ok_or(PublicationError::ArithmeticOverflow { context: "baseline_raw_bytes" })?;
-            if total_baseline_raw > limits.baseline_raw_bytes {
-                return Err(PublicationError::InvalidLength {
-                    section: "baseline_raw_bytes",
-                    expected: limits.baseline_raw_bytes,
-                    actual: total_baseline_raw,
-                });
+                for i in 0..baseline_count {
+                    let entry_slice = &base_slice[i * BASELINE_STRIDE..(i + 1) * BASELINE_STRIDE];
+                    let record = decode_baseline_record(entry_slice)?;
+                    let (raw_req, raw_resp) = validate_baseline_entry_and_slices(
+                        bytes,
+                        &mut cursor,
+                        blob_start,
+                        blob_end,
+                        i,
+                        &record,
+                        &coverage,
+                        &limits,
+                        &mut expected_first_key,
+                        &mut total_baseline_raw,
+                    )?;
+                    if raw_sha256(raw_req) != record.request_sha256 {
+                        return Err(PublicationError::DigestMismatch {
+                            section: "baseline_request",
+                        });
+                    }
+                    if raw_sha256(raw_resp) != record.response_sha256 {
+                        return Err(PublicationError::DigestMismatch {
+                            section: "baseline_response",
+                        });
+                    }
+                    let mut zeroed = record;
+                    zeroed.request_offset = 0;
+                    zeroed.response_offset = 0;
+                    records.push(zeroed);
+                    slice_pairs.push((raw_req, raw_resp));
+                }
+                if expected_first_key != header.key_count {
+                    return Err(PublicationError::InvalidBaselineRecord {
+                        reason: "baseline batches do not cover exact manifest key set",
+                    });
+                }
+                let calc_baseline_digest = compute_baselines_digest_stream(
+                    records.iter().zip(slice_pairs.iter()).map(|(r, &(rq, rs))| (r, rq, rs)),
+                )?;
+                if coverage.baseline_digest != calc_baseline_digest {
+                    return Err(PublicationError::DigestMismatch { section: "baselines" });
+                }
+
+                let estimated_meta = baseline_count
+                    .saturating_mul(std::mem::size_of::<VerifiedReaderBaselineEntry>())
+                    .saturating_add(std::mem::size_of::<VerifiedReaderBaselines>());
+                let estimated_total = usize::try_from(total_baseline_raw)
+                    .ok()
+                    .and_then(|raw| raw.checked_add(estimated_meta));
+                if estimated_total.is_some_and(|est| est <= max_cache_bytes) {
+                    let mut entries = Vec::new();
+                    entries.try_reserve_exact(baseline_count).map_err(|_| {
+                        PublicationError::ResourceLimit {
+                            resource: "reader_baseline_cache_alloc",
+                            current: baseline_count as u64,
+                            limit: key_count as u64,
+                        }
+                    })?;
+                    let mut raw_cap_bytes: usize = 0;
+                    for (zeroed, (raw_req, raw_resp)) in records.iter().zip(slice_pairs) {
+                        let mut req_vec = Vec::new();
+                        req_vec.try_reserve_exact(raw_req.len()).map_err(|_| {
+                            PublicationError::ResourceLimit {
+                                resource: "reader_baseline_cache_alloc",
+                                current: raw_req.len() as u64,
+                                limit: limits.baseline_raw_bytes,
+                            }
+                        })?;
+                        req_vec.extend_from_slice(raw_req);
+
+                        let mut resp_vec = Vec::new();
+                        resp_vec.try_reserve_exact(raw_resp.len()).map_err(|_| {
+                            PublicationError::ResourceLimit {
+                                resource: "reader_baseline_cache_alloc",
+                                current: raw_resp.len() as u64,
+                                limit: limits.baseline_raw_bytes,
+                            }
+                        })?;
+                        resp_vec.extend_from_slice(raw_resp);
+
+                        raw_cap_bytes = raw_cap_bytes
+                            .saturating_add(req_vec.capacity())
+                            .saturating_add(resp_vec.capacity());
+                        entries.push(VerifiedReaderBaselineEntry {
+                            encoded_zero_offsets: encode_baseline_record(zeroed),
+                            raw_request: req_vec,
+                            raw_response: resp_vec,
+                        });
+                    }
+                    let meta_cap = entries
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<VerifiedReaderBaselineEntry>())
+                        .saturating_add(std::mem::size_of::<VerifiedReaderBaselines>());
+                    let capacity_bytes = raw_cap_bytes.saturating_add(meta_cap);
+                    let epoch_key = EpochKey::from_records(&source, &limits, &coverage);
+                    candidate_baselines = Some(VerifiedReaderBaselines {
+                        epoch_key,
+                        coverage,
+                        total_raw_bytes: total_baseline_raw,
+                        batches: entries,
+                        capacity_bytes,
+                    });
+                }
             }
-
-            baselines.push(OwnedBaselineBatch {
-                record,
-                raw_request: raw_req.to_vec(),
-                raw_response: raw_resp.to_vec(),
-            });
-        }
-
-        if expected_first_key != header.key_count {
-            return Err(PublicationError::InvalidBaselineRecord {
-                reason: "baseline batches do not cover exact manifest key set",
-            });
-        }
-
-        let calc_baseline_digest = compute_baselines_digest(&baselines)?;
-        if coverage.baseline_digest != calc_baseline_digest {
-            return Err(PublicationError::DigestMismatch { section: "baselines" });
         }
 
         // Compute account_map_digest and clock_account_digest.
@@ -1569,23 +1812,116 @@ impl PublicationCodec {
             publication_id: publication.publication_id,
         };
 
-        Ok(ValidatedPage {
-            header,
-            identity,
-            publication,
-            source,
-            coverage,
-            bank,
-            completion,
-            limits,
-            manifest,
-            accounts,
-            key_counts,
-            baselines,
-            path_proof,
-            clock,
-        })
+        match target {
+            DecodeTarget::FullPage => Ok(DecodeResult::FullPage(ValidatedPage {
+                header,
+                identity,
+                publication,
+                source,
+                coverage,
+                bank,
+                completion,
+                limits,
+                manifest,
+                accounts,
+                key_counts,
+                baselines: full_baselines,
+                path_proof,
+                clock,
+            })),
+            DecodeTarget::Snapshot { .. } => Ok(DecodeResult::Snapshot {
+                parts: VerifiedSnapshotParts {
+                    identity,
+                    publication,
+                    source,
+                    coverage,
+                    bank,
+                    completion,
+                    clock,
+                    file_len: header.file_len,
+                    manifest,
+                    accounts,
+                },
+                candidate_baselines,
+            }),
+        }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_baseline_entry_and_slices<'a>(
+    bytes: &'a [u8],
+    cursor: &mut u64,
+    blob_start: u64,
+    blob_end: u64,
+    index: usize,
+    record: &BaselineBatchRecord,
+    coverage: &CoverageRecord,
+    limits: &Limits,
+    expected_first_key: &mut u32,
+    total_baseline_raw: &mut u64,
+) -> Result<(&'a [u8], &'a [u8]), PublicationError> {
+    if record.batch_id != index as u64 {
+        return Err(PublicationError::InvalidBaselineRecord {
+            reason: "batch_id must be contiguous starting at 0",
+        });
+    }
+    if record.first_key_index != *expected_first_key || record.key_count == 0 {
+        return Err(PublicationError::InvalidBaselineRecord {
+            reason: "baseline batch key range must be contiguous and non-empty",
+        });
+    }
+    *expected_first_key = expected_first_key
+        .checked_add(record.key_count)
+        .ok_or(PublicationError::ArithmeticOverflow { context: "baseline_key_coverage" })?;
+    if record.context_slot <= coverage.activation_slot_exclusive
+        || record.context_slot > coverage.anchor_slot
+    {
+        return Err(PublicationError::InvalidBaselineRecord {
+            reason: "baseline context_slot outside (activation_slot_exclusive, anchor_slot]",
+        });
+    }
+    if record.request_len == 0 || record.response_len == 0 {
+        return Err(PublicationError::InvalidBaselineRecord {
+            reason: "baseline raw request and response must be non-empty",
+        });
+    }
+
+    let raw_req = take_canonical_blob_slice(
+        bytes,
+        cursor,
+        blob_start,
+        blob_end,
+        record.request_offset,
+        record.request_len,
+        "baseline_request",
+    )?;
+    let raw_resp = take_canonical_blob_slice(
+        bytes,
+        cursor,
+        blob_start,
+        blob_end,
+        record.response_offset,
+        record.response_len,
+        "baseline_response",
+    )?;
+
+    let batch_raw = record
+        .request_len
+        .checked_add(record.response_len)
+        .ok_or(PublicationError::ArithmeticOverflow { context: "baseline_raw_bytes" })?;
+    *total_baseline_raw = total_baseline_raw
+        .checked_add(batch_raw)
+        .ok_or(PublicationError::ArithmeticOverflow { context: "baseline_raw_bytes" })?;
+    if *total_baseline_raw > limits.baseline_raw_bytes {
+        return Err(PublicationError::InvalidLength {
+            section: "baseline_raw_bytes",
+            expected: limits.baseline_raw_bytes,
+            actual: *total_baseline_raw,
+        });
+    }
+
+    Ok((raw_req, raw_resp))
 }
 
 #[cfg(any(test, feature = "producer"))]
