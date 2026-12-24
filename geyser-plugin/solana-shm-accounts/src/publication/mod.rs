@@ -43,7 +43,10 @@ pub mod reader;
 pub mod writer;
 
 #[cfg(any(test, feature = "producer"))]
-pub use codec::{CompletionFacts, PublicationInputs};
+pub use codec::{
+    CompletionFacts, EpochKey, PublicationInputs, SharedPublicationInputs, VerifiedAccountEncoding,
+    VerifiedEpochBaselines,
+};
 pub use codec::{PublicationCodec, ValidatedPage, VerifiedCompletion, VerifiedPublication};
 #[cfg(any(test, feature = "producer"))]
 pub use control::ControlRegionWriter;
