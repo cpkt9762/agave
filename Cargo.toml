@@ -40,7 +40,6 @@ members = [
     "geyser-plugin-host/test-plugin",
     "geyser-plugin-interface",
     "geyser-plugin-manager",
-    "geyser-plugin/solana-shm-accounts",
     "gossip",
     "gossip-cli",
     "install",
@@ -137,6 +136,7 @@ members = [
 exclude = [
     "ci/xtask",
     "dev-bins",
+    "geyser-plugin/solana-shm-accounts",
     "programs/sbf",
     "svm/tests/example-programs",
 ]

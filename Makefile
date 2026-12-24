@@ -57,7 +57,7 @@ test-pre-accounts:
 
 ## Run solana-shm-accounts tests
 test-shm:
-	cargo test -p solana-shm-accounts
+	cd geyser-plugin/solana-shm-accounts && cargo test --all-targets
 
 ## Print available targets
 help:

@@ -1,0 +1,57 @@
+{
+  "G1-present-signed": {
+    "bytes": 259,
+    "semantic_digest": "246c111a7ac08c578f9ef29b41d3c71728acd1b7f53e7ece6dea9c9fc2d6dece",
+    "sha256": "9adb5891f8198317218004618850b53454308cec9de95ec82b0f2e8c9fb0f844"
+  },
+  "G2-absent-rpc": {
+    "bytes": 256,
+    "semantic_digest": "e72d0b43b7bf93dfcdccb927a22d9fdd85dfeca9702a720f7395315297df73b3",
+    "sha256": "ec88c2d6e933d28eedac532d75edc260d53b3daae4c645bf671fc068cccfdc82"
+  },
+  "G3-absent-tombstone": {
+    "bytes": 259,
+    "semantic_digest": "8b771c624f7663c9030f4ce16644d866c968b3c0d0c4e0ee886f56cbbab3d777",
+    "sha256": "95b0a6aa7120392f53326e122da1a59fba916128a159a0a298d41d4d44958131"
+  },
+  "G4-zero-counts": {
+    "bytes": 136,
+    "semantic_digest": "7173815bda43d31d77923e6807c9e58cec2579f63f5eda4f5d8970d92c4ddfca",
+    "sha256": "b11b65d231011a1a5796aa53167d51d34797141979600f3258e221c80b3019f4"
+  },
+  "G5-bank-zero-id": {
+    "bytes": 256,
+    "semantic_digest": "eab774333c19873da43528f3385c5c6465b8469d13f3fbe2f00e3c063c601191",
+    "sha256": "3fead4b9b82610ddc5e87765808645ee20f1b3f9daf64ab8888b48deaa47da6a"
+  },
+  "G6-header": {
+    "bytes": 256,
+    "sha256": "2c4c9aa9fb1603b8cac875bd409e18077d2477a992b1ac5d20d5270d61606d25"
+  },
+  "G7-publication": {
+    "bytes": 256,
+    "semantic_digest": "d2949cdc757979ad7153c79f81303730b612aeaeabd8fccf3630de902357fa82",
+    "sha256": "9bbe8fc1b6ab3a695a1daaa08c66cc2b76aea899985ef43304f8a8b104407c9d"
+  },
+  "G8-bootstrap": {
+    "bytes": 8192,
+    "semantic_digest": "3f70b88ce809b7742bc41cd607d36aac4ecdd7fb9bef13d8143dce684db8856d",
+    "sha256": "385ef20bf4824bf28cdffb21ff0c88ca4d74b4716623391bd2ffee8416eae65e"
+  },
+  "G8-descendant": {
+    "bytes": 8192,
+    "semantic_digest": "8d4112457964ce836fe0b19ba9cf6de65370fe32c06d7064978bd6d66183e34b",
+    "sha256": "367599164fa823b9cf236ff0026744e8c3ef34e57d846c8543ca7e9872501c01"
+  },
+  "constants": {
+    "G1_data_sha256": "5a4619fe8105da7516b3f3e4e8f79e47c542b20e615aa49aab8be3dfb5990215",
+    "baseline_digest": "c052a37bd73eec480f43871a74a3dbc577d847655dac1c11870262ead20cd187",
+    "clock_key_hex": "06a7d51718c774c928566398691d5eb68b5eb8a39b4b6d5c73555b2100000000",
+    "clock_owner_hex": "06a7d5171875f729c73d93408f216120067ed88c76e08c287fc1946000000000",
+    "empty_account_events_digest": "b40d81d3dcf67237bf2f5e720a98ed585a725e1e1d106d865be219b1f21aa1d8",
+    "empty_data_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "path_bytes": 2851,
+    "path_digest": "f8ade607c3c9ef41761e577bb34ac00c4e7442dc379713a79db7c942ee880fe0",
+    "schema_id": "486ccaafefc0948d9a0ffef3ffadcccfddc5edb9cdfa7b83e2b3a9d1381b1845"
+  }
+}
