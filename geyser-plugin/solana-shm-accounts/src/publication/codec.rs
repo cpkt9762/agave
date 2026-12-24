@@ -7,11 +7,11 @@ use std::collections::HashSet;
 
 use crate::publication::error::PublicationError;
 use crate::publication::identity::{
-    AccountRecord, BankRecord, BaselineBatchRecord, CompletionRecord, CoverageRecord,
+    AccountRecord, BankRecord, BaselineBatchRecord, CompletionRecord, CoverageRecord, DomainHasher,
     EMPTY_DATA_SHA256, FrozenClock, GenerationHeader, KeyCountRecord, ManifestEntry,
     OwnedAccountRecord, OwnedBaselineBatch, PathProof, PathProofNode, PublicationIdentity,
     PublicationRecord, SourceRecord, domain_hash, encode_limits_bytes, hash_baseline_root,
-    hash_blockmeta, hash_processed, push_framed, raw_sha256, schema_id,
+    hash_blockmeta, hash_processed, raw_sha256, schema_id,
 };
 #[cfg(any(test, feature = "producer"))]
 use crate::publication::identity::{hash_entries, hash_transactions};
@@ -2415,23 +2415,45 @@ pub fn decode_account_record(bytes: &[u8]) -> Result<AccountRecord, PublicationE
     Ok(rec)
 }
 
+/// Encodes canonical account header bytes (`Account256` with `data_offset = 0`).
+#[must_use]
+pub(crate) fn encode_canonical_account_header(rec: &AccountRecord) -> [u8; ACCOUNT_STRIDE] {
+    let mut zeroed = *rec;
+    zeroed.data_offset = 0;
+    encode_account_record(&zeroed)
+}
+
 /// Encodes canonical account bytes (`Account256` with `data_offset = 0` followed by raw data).
 #[must_use]
 pub fn encode_canonical_account(acc: &OwnedAccountRecord) -> Vec<u8> {
-    let mut rec = acc.record;
-    rec.data_offset = 0;
+    let hdr = encode_canonical_account_header(&acc.record);
     let mut out = Vec::with_capacity(ACCOUNT_STRIDE + acc.data.len());
-    out.extend_from_slice(&encode_account_record(&rec));
+    out.extend_from_slice(&hdr);
     out.extend_from_slice(&acc.data);
     out
+}
+
+/// Computes `H("account", canonical_account)` without concatenating into a temporary buffer.
+pub(crate) fn compute_canonical_account_digest_parts(
+    rec: &AccountRecord,
+    data: &[u8],
+) -> Result<[u8; 32], PublicationError> {
+    let data_len = usize_to_u64(data.len(), "canonical_account_data_len")?;
+    let total_len = (ACCOUNT_STRIDE as u64)
+        .checked_add(data_len)
+        .ok_or(PublicationError::ArithmeticOverflow { context: "canonical_account_len" })?;
+    let hdr = encode_canonical_account_header(rec);
+    let mut hasher = DomainHasher::new("account", total_len);
+    hasher.update(&hdr)?;
+    hasher.update(data)?;
+    hasher.finalize()
 }
 
 /// Computes `H("account", canonical_account)`.
 pub fn compute_canonical_account_digest(
     acc: &OwnedAccountRecord,
 ) -> Result<[u8; 32], PublicationError> {
-    let canon = encode_canonical_account(acc);
-    Ok(domain_hash("account", &canon))
+    compute_canonical_account_digest_parts(&acc.record, &acc.data)
 }
 
 /// Encodes `KeyCount64`.
@@ -2469,7 +2491,17 @@ pub fn decode_key_count_record(bytes: &[u8]) -> Result<KeyCountRecord, Publicati
 /// Encodes `u64_le(N) || KeyCount64 * N` (matching `G4-zero-counts.bin` and `H("counts", ...)`).
 pub fn encode_key_counts_payload(counts: &[KeyCountRecord]) -> Result<Vec<u8>, PublicationError> {
     let n = usize_to_u64(counts.len(), "key_counts_len")?;
-    let mut out = Vec::with_capacity(8 + counts.len().saturating_mul(KEY_COUNT_STRIDE));
+    let total_len = n
+        .checked_mul(KEY_COUNT_STRIDE as u64)
+        .and_then(|v| v.checked_add(8))
+        .ok_or(PublicationError::ArithmeticOverflow { context: "key_counts_payload_len" })?;
+    let total_usize = u64_to_usize(total_len, "key_counts_payload_len")?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(total_usize).map_err(|_| PublicationError::ResourceLimit {
+        resource: "key_counts_payload_alloc",
+        current: total_len,
+        limit: total_len,
+    })?;
     out.extend_from_slice(&n.to_le_bytes());
     for kc in counts {
         out.extend_from_slice(&encode_key_count_record(kc));
@@ -2477,70 +2509,118 @@ pub fn encode_key_counts_payload(counts: &[KeyCountRecord]) -> Result<Vec<u8>, P
     Ok(out)
 }
 
-/// Computes `H("counts", u64_le(N) || KeyCount64 * N)`.
+/// Computes `H("counts", u64_le(N) || KeyCount64 * N)` via streaming SHA-256.
 pub fn compute_key_counts_digest(counts: &[KeyCountRecord]) -> Result<[u8; 32], PublicationError> {
-    let payload = encode_key_counts_payload(counts)?;
-    Ok(domain_hash("counts", &payload))
+    let n = usize_to_u64(counts.len(), "key_counts_len")?;
+    let total_len = n
+        .checked_mul(KEY_COUNT_STRIDE as u64)
+        .and_then(|v| v.checked_add(8))
+        .ok_or(PublicationError::ArithmeticOverflow { context: "key_counts_digest_len" })?;
+    let mut hasher = DomainHasher::new("counts", total_len);
+    hasher.update(&n.to_le_bytes())?;
+    for kc in counts {
+        hasher.update(&encode_key_count_record(kc))?;
+    }
+    hasher.finalize()
 }
 
-/// Computes `H("manifest", u64_le(N) || Manifest64 * N)`.
+/// Computes `H("manifest", u64_le(N) || Manifest64 * N)` via streaming SHA-256.
 pub fn compute_manifest_digest(manifest: &[ManifestEntry]) -> Result<[u8; 32], PublicationError> {
     let n = usize_to_u64(manifest.len(), "manifest_len")?;
-    let mut out = Vec::with_capacity(8 + manifest.len().saturating_mul(MANIFEST_STRIDE));
-    out.extend_from_slice(&n.to_le_bytes());
+    let total_len = n
+        .checked_mul(MANIFEST_STRIDE as u64)
+        .and_then(|v| v.checked_add(8))
+        .ok_or(PublicationError::ArithmeticOverflow { context: "manifest_digest_len" })?;
+    let mut hasher = DomainHasher::new("manifest", total_len);
+    hasher.update(&n.to_le_bytes())?;
     for entry in manifest {
-        out.extend_from_slice(&encode_manifest_entry(entry));
+        hasher.update(&encode_manifest_entry(entry))?;
     }
-    Ok(domain_hash("manifest", &out))
+    hasher.finalize()
 }
 
-/// Computes `H("account-map", u64_le(N) || F(canon_acc_0) || ...)`.
+/// Streams `H(tag, u64_le(N) || F(Account256_zero_offset || data_0) || ...)` without intermediate Vecs.
+pub(crate) fn compute_framed_accounts_digest_stream<'a, I>(
+    tag: &str,
+    items: I,
+) -> Result<[u8; 32], PublicationError>
+where
+    I: ExactSizeIterator<Item = (&'a AccountRecord, &'a [u8])> + Clone,
+{
+    let n = usize_to_u64(items.len(), "framed_accounts_len")?;
+    let mut total_len: u64 = 8;
+    for (_, data) in items.clone() {
+        let data_len = usize_to_u64(data.len(), "framed_account_data_len")?;
+        let canon_len = (ACCOUNT_STRIDE as u64)
+            .checked_add(data_len)
+            .ok_or(PublicationError::ArithmeticOverflow { context: "framed_account_canon_len" })?;
+        let framed_len = 8u64
+            .checked_add(canon_len)
+            .ok_or(PublicationError::ArithmeticOverflow { context: "framed_account_framed_len" })?;
+        total_len = total_len
+            .checked_add(framed_len)
+            .ok_or(PublicationError::ArithmeticOverflow { context: "framed_account_total_len" })?;
+    }
+    let mut hasher = DomainHasher::new(tag, total_len);
+    hasher.update(&n.to_le_bytes())?;
+    for (rec, data) in items {
+        let hdr = encode_canonical_account_header(rec);
+        hasher.update_framed_parts(&[&hdr, data])?;
+    }
+    hasher.finalize()
+}
+
+/// Computes `H("account-map", u64_le(N) || F(canon_acc_0) || ...)` via streaming SHA-256.
 pub fn compute_account_map_digest(
     accounts: &[OwnedAccountRecord],
 ) -> Result<[u8; 32], PublicationError> {
-    let n = usize_to_u64(accounts.len(), "account_map_len")?;
-    let mut out = Vec::new();
-    out.extend_from_slice(&n.to_le_bytes());
-    for acc in accounts {
-        let canon = encode_canonical_account(acc);
-        push_framed(&mut out, &canon)?;
-    }
-    Ok(domain_hash("account-map", &out))
+    compute_framed_accounts_digest_stream(
+        "account-map",
+        accounts.iter().map(|acc| (&acc.record, acc.data.as_slice())),
+    )
 }
 
-/// Computes `H("delta", u64_le(K) || F(canon_acc_0) || ...)`.
+/// Computes `H("delta", u64_le(K) || F(canon_acc_0) || ...)` via streaming SHA-256.
 pub fn compute_delta_digest(
     delta_accounts: &[OwnedAccountRecord],
 ) -> Result<[u8; 32], PublicationError> {
-    let k = usize_to_u64(delta_accounts.len(), "delta_len")?;
-    let mut out = Vec::new();
-    out.extend_from_slice(&k.to_le_bytes());
-    for acc in delta_accounts {
-        let canon = encode_canonical_account(acc);
-        push_framed(&mut out, &canon)?;
-    }
-    Ok(domain_hash("delta", &out))
+    compute_framed_accounts_digest_stream(
+        "delta",
+        delta_accounts.iter().map(|acc| (&acc.record, acc.data.as_slice())),
+    )
 }
 
-/// Computes `H("account-events", ...)` for `(ingress_seq, callback_mono_ns, canonical_account)` entries.
+/// Computes `H("account-events", ...)` for `(ingress_seq, callback_mono_ns, canonical_account)`
+/// entries via streaming SHA-256 without intermediate concatenations.
 pub fn compute_account_events_digest(
     events: &[(u64, u64, OwnedAccountRecord)],
 ) -> Result<[u8; 32], PublicationError> {
     let count = usize_to_u64(events.len(), "account_events_len")?;
-    let mut out = Vec::new();
-    out.extend_from_slice(&count.to_le_bytes());
-    for (seq, mono_ns, acc) in events {
-        let mut adjusted = acc.clone();
-        adjusted.record.covered_observed_seq = *seq;
-        adjusted.record.data_offset = 0;
-        let canon = encode_canonical_account(&adjusted);
-        let mut item = Vec::with_capacity(16 + canon.len());
-        item.extend_from_slice(&seq.to_le_bytes());
-        item.extend_from_slice(&mono_ns.to_le_bytes());
-        item.extend_from_slice(&canon);
-        push_framed(&mut out, &item)?;
+    let mut total_len: u64 = 8;
+    for (_, _, acc) in events {
+        let data_len = usize_to_u64(acc.data.len(), "account_events_data_len")?;
+        let item_len = (16u64 + ACCOUNT_STRIDE as u64)
+            .checked_add(data_len)
+            .ok_or(PublicationError::ArithmeticOverflow { context: "account_events_item_len" })?;
+        let framed_len = 8u64
+            .checked_add(item_len)
+            .ok_or(PublicationError::ArithmeticOverflow { context: "account_events_framed_len" })?;
+        total_len = total_len
+            .checked_add(framed_len)
+            .ok_or(PublicationError::ArithmeticOverflow { context: "account_events_total_len" })?;
     }
-    Ok(domain_hash("account-events", &out))
+    let mut hasher = DomainHasher::new("account-events", total_len);
+    hasher.update(&count.to_le_bytes())?;
+    for (seq, mono_ns, acc) in events {
+        let mut rec = acc.record;
+        rec.covered_observed_seq = *seq;
+        rec.data_offset = 0;
+        let hdr = encode_account_record(&rec);
+        let seq_le = seq.to_le_bytes();
+        let mono_le = mono_ns.to_le_bytes();
+        hasher.update_framed_parts(&[&seq_le, &mono_le, &hdr, acc.data.as_slice()])?;
+    }
+    hasher.finalize()
 }
 
 /// Encodes `Baseline128`.
@@ -2585,47 +2665,118 @@ pub fn decode_baseline_record(bytes: &[u8]) -> Result<BaselineBatchRecord, Publi
     })
 }
 
+/// Streams `H("baselines", u64_le(B) || F(Baseline128_zero_offsets) || F(req) || F(resp) ...)`.
+pub(crate) fn compute_baselines_digest_stream<'a, I>(items: I) -> Result<[u8; 32], PublicationError>
+where
+    I: ExactSizeIterator<Item = (&'a BaselineBatchRecord, &'a [u8], &'a [u8])> + Clone,
+{
+    let b = usize_to_u64(items.len(), "baselines_len")?;
+    let mut total_len: u64 = 8;
+    let rec_framed_len = 8u64 + BASELINE_STRIDE as u64;
+    for (_, raw_req, raw_resp) in items.clone() {
+        let req_len = usize_to_u64(raw_req.len(), "baselines_req_len")?;
+        let resp_len = usize_to_u64(raw_resp.len(), "baselines_resp_len")?;
+        let batch_len = rec_framed_len
+            .checked_add(8)
+            .and_then(|v| v.checked_add(req_len))
+            .and_then(|v| v.checked_add(8))
+            .and_then(|v| v.checked_add(resp_len))
+            .ok_or(PublicationError::ArithmeticOverflow { context: "baselines_batch_len" })?;
+        total_len = total_len
+            .checked_add(batch_len)
+            .ok_or(PublicationError::ArithmeticOverflow { context: "baselines_total_len" })?;
+    }
+    let mut hasher = DomainHasher::new("baselines", total_len);
+    hasher.update(&b.to_le_bytes())?;
+    for (rec, raw_req, raw_resp) in items {
+        let mut zeroed = *rec;
+        zeroed.request_offset = 0;
+        zeroed.response_offset = 0;
+        let rec_bytes = encode_baseline_record(&zeroed);
+        hasher.update_framed(&rec_bytes)?;
+        hasher.update_framed(raw_req)?;
+        hasher.update_framed(raw_resp)?;
+    }
+    hasher.finalize()
+}
+
 /// Computes `H("baselines", u64_le(B) || F(Baseline128_zero_offsets) || F(req) || F(resp) ...)`.
 pub fn compute_baselines_digest(
     baselines: &[OwnedBaselineBatch],
 ) -> Result<[u8; 32], PublicationError> {
-    let b = usize_to_u64(baselines.len(), "baselines_len")?;
-    let mut out = Vec::new();
-    out.extend_from_slice(&b.to_le_bytes());
-    for batch in baselines {
-        let mut zeroed = batch.record;
-        zeroed.request_offset = 0;
-        zeroed.response_offset = 0;
-        let rec_bytes = encode_baseline_record(&zeroed);
-        push_framed(&mut out, &rec_bytes)?;
-        push_framed(&mut out, &batch.raw_request)?;
-        push_framed(&mut out, &batch.raw_response)?;
-    }
-    Ok(domain_hash("baselines", &out))
+    compute_baselines_digest_stream(
+        baselines.iter().map(|b| (&b.record, b.raw_request.as_slice(), b.raw_response.as_slice())),
+    )
 }
 
-/// Encodes a [`PathProof`] per spec §2.1.8.
+/// Encodes a [`PathProof`] per spec §2.1.8 with exact pre-computed capacity and no intermediate
+/// per-node buffers.
 pub fn encode_path_proof(path: &PathProof) -> Result<Vec<u8>, PublicationError> {
     let count = usize_to_u64(path.nodes.len(), "path_proof_nodes")?;
-    let mut out = Vec::new();
-    out.extend_from_slice(&count.to_le_bytes());
+    let mut node_lens = Vec::new();
+    node_lens.try_reserve_exact(path.nodes.len()).map_err(|_| PublicationError::ResourceLimit {
+        resource: "path_proof_encode_alloc",
+        current: count,
+        limit: count,
+    })?;
+    let mut total_len: u64 = 8;
     for node in &path.nodes {
-        let mut node_buf = Vec::new();
-        node_buf.extend_from_slice(&encode_bank(&node.bank));
-        node_buf.extend_from_slice(&encode_completion(&node.completion));
+        let kc_count = usize_to_u64(node.key_counts.len(), "path_node_key_counts")?;
+        let kc_bytes = kc_count
+            .checked_mul(KEY_COUNT_STRIDE as u64)
+            .ok_or(PublicationError::ArithmeticOverflow { context: "path_node_kc_bytes" })?;
+        let mut node_len = (BANK_RECORD_LEN as u64)
+            .checked_add(COMPLETION_RECORD_LEN as u64)
+            .and_then(|v| v.checked_add(8))
+            .and_then(|v| v.checked_add(kc_bytes))
+            .and_then(|v| v.checked_add(8))
+            .ok_or(PublicationError::ArithmeticOverflow { context: "path_node_len" })?;
+        for da in &node.delta_accounts {
+            let dlen = usize_to_u64(da.data.len(), "path_node_delta_len")?;
+            let framed_delta = (8u64 + ACCOUNT_STRIDE as u64)
+                .checked_add(dlen)
+                .ok_or(PublicationError::ArithmeticOverflow { context: "path_node_delta_len" })?;
+            node_len = node_len
+                .checked_add(framed_delta)
+                .ok_or(PublicationError::ArithmeticOverflow { context: "path_node_len" })?;
+        }
+        node_lens.push(node_len);
+        total_len = total_len
+            .checked_add(8)
+            .and_then(|v| v.checked_add(node_len))
+            .ok_or(PublicationError::ArithmeticOverflow { context: "path_proof_total_len" })?;
+    }
+
+    let total_usize = u64_to_usize(total_len, "path_proof_total_len")?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(total_usize).map_err(|_| PublicationError::ResourceLimit {
+        resource: "path_proof_encode_alloc",
+        current: total_len,
+        limit: total_len,
+    })?;
+    out.extend_from_slice(&count.to_le_bytes());
+    for (node, node_len) in path.nodes.iter().zip(node_lens) {
+        out.extend_from_slice(&node_len.to_le_bytes());
+        out.extend_from_slice(&encode_bank(&node.bank));
+        out.extend_from_slice(&encode_completion(&node.completion));
         let n = usize_to_u64(node.key_counts.len(), "path_node_key_counts")?;
-        node_buf.extend_from_slice(&n.to_le_bytes());
+        out.extend_from_slice(&n.to_le_bytes());
         for kc in &node.key_counts {
-            node_buf.extend_from_slice(&encode_key_count_record(kc));
+            out.extend_from_slice(&encode_key_count_record(kc));
         }
         let k = usize_to_u64(node.delta_accounts.len(), "path_node_deltas")?;
-        node_buf.extend_from_slice(&k.to_le_bytes());
+        out.extend_from_slice(&k.to_le_bytes());
         for da in &node.delta_accounts {
-            let canon = encode_canonical_account(da);
-            push_framed(&mut node_buf, &canon)?;
+            let hdr = encode_canonical_account_header(&da.record);
+            let canon_len = (ACCOUNT_STRIDE as u64)
+                .checked_add(usize_to_u64(da.data.len(), "path_node_delta_len")?)
+                .ok_or(PublicationError::ArithmeticOverflow { context: "path_node_delta_len" })?;
+            out.extend_from_slice(&canon_len.to_le_bytes());
+            out.extend_from_slice(&hdr);
+            out.extend_from_slice(&da.data);
         }
-        push_framed(&mut out, &node_buf)?;
     }
+    debug_assert_eq!(out.len(), total_usize);
     Ok(out)
 }
 
@@ -3773,5 +3924,304 @@ mod tests {
         .expect("verify G8 descendant publication");
         let desc_prep = PublicationWriter::verify_and_prepare(desc_vp).expect("prepare descendant");
         assert_eq!(desc_prep.as_bytes(), desc_fixture.as_slice());
+    }
+
+    // Frozen reference implementations from base commit (Vec concatenation + domain_hash)
+    // kept strictly inside #[cfg(test)] as independent oracle for C1 streaming SHA equivalence.
+    fn ref_account_map_digest(accounts: &[OwnedAccountRecord]) -> [u8; 32] {
+        use crate::publication::identity::push_framed;
+        let mut out = Vec::new();
+        out.extend_from_slice(&(accounts.len() as u64).to_le_bytes());
+        for acc in accounts {
+            let canon = encode_canonical_account(acc);
+            push_framed(&mut out, &canon).expect("ref push_framed");
+        }
+        domain_hash("account-map", &out)
+    }
+
+    fn ref_delta_digest(accounts: &[OwnedAccountRecord]) -> [u8; 32] {
+        use crate::publication::identity::push_framed;
+        let mut out = Vec::new();
+        out.extend_from_slice(&(accounts.len() as u64).to_le_bytes());
+        for acc in accounts {
+            let canon = encode_canonical_account(acc);
+            push_framed(&mut out, &canon).expect("ref push_framed");
+        }
+        domain_hash("delta", &out)
+    }
+
+    fn ref_account_events_digest(events: &[(u64, u64, OwnedAccountRecord)]) -> [u8; 32] {
+        use crate::publication::identity::push_framed;
+        let mut out = Vec::new();
+        out.extend_from_slice(&(events.len() as u64).to_le_bytes());
+        for (seq, mono_ns, acc) in events {
+            let mut adjusted = acc.clone();
+            adjusted.record.covered_observed_seq = *seq;
+            adjusted.record.data_offset = 0;
+            let canon = encode_canonical_account(&adjusted);
+            let mut item = Vec::with_capacity(16 + canon.len());
+            item.extend_from_slice(&seq.to_le_bytes());
+            item.extend_from_slice(&mono_ns.to_le_bytes());
+            item.extend_from_slice(&canon);
+            push_framed(&mut out, &item).expect("ref push_framed");
+        }
+        domain_hash("account-events", &out)
+    }
+
+    fn ref_baselines_digest(baselines: &[OwnedBaselineBatch]) -> [u8; 32] {
+        use crate::publication::identity::push_framed;
+        let mut out = Vec::new();
+        out.extend_from_slice(&(baselines.len() as u64).to_le_bytes());
+        for batch in baselines {
+            let mut zeroed = batch.record;
+            zeroed.request_offset = 0;
+            zeroed.response_offset = 0;
+            let rec_bytes = encode_baseline_record(&zeroed);
+            push_framed(&mut out, &rec_bytes).expect("ref push_framed");
+            push_framed(&mut out, &batch.raw_request).expect("ref push_framed");
+            push_framed(&mut out, &batch.raw_response).expect("ref push_framed");
+        }
+        domain_hash("baselines", &out)
+    }
+
+    fn ref_key_counts_digest(counts: &[KeyCountRecord]) -> [u8; 32] {
+        let mut out = Vec::with_capacity(8 + counts.len() * KEY_COUNT_STRIDE);
+        out.extend_from_slice(&(counts.len() as u64).to_le_bytes());
+        for kc in counts {
+            out.extend_from_slice(&encode_key_count_record(kc));
+        }
+        domain_hash("counts", &out)
+    }
+
+    fn ref_manifest_digest(manifest: &[ManifestEntry]) -> [u8; 32] {
+        let mut out = Vec::with_capacity(8 + manifest.len() * MANIFEST_STRIDE);
+        out.extend_from_slice(&(manifest.len() as u64).to_le_bytes());
+        for entry in manifest {
+            out.extend_from_slice(&encode_manifest_entry(entry));
+        }
+        domain_hash("manifest", &out)
+    }
+
+    fn ref_hash_transactions(entries: &[(u64, [u8; 64], bool, bool)]) -> [u8; 32] {
+        use crate::publication::identity::push_framed;
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+        for (index, signature, is_vote, failed) in entries {
+            let mut item = [0u8; 74];
+            item[0..8].copy_from_slice(&index.to_le_bytes());
+            item[8..72].copy_from_slice(signature);
+            item[72] = u8::from(*is_vote);
+            item[73] = u8::from(*failed);
+            push_framed(&mut buf, &item).expect("ref push_framed");
+        }
+        domain_hash("transactions", &buf)
+    }
+
+    fn ref_hash_entries(entries: &[(u64, u64, u64, u64, [u8; 32])]) -> [u8; 32] {
+        use crate::publication::identity::push_framed;
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+        for (index, start_tx, exec_tx, num_hashes, hash) in entries {
+            let mut item = [0u8; 64];
+            item[0..8].copy_from_slice(&index.to_le_bytes());
+            item[8..16].copy_from_slice(&start_tx.to_le_bytes());
+            item[16..24].copy_from_slice(&exec_tx.to_le_bytes());
+            item[24..32].copy_from_slice(&num_hashes.to_le_bytes());
+            item[32..64].copy_from_slice(hash);
+            push_framed(&mut buf, &item).expect("ref push_framed");
+        }
+        domain_hash("entries", &buf)
+    }
+
+    #[rstest::rstest]
+    #[case::empty(0)]
+    #[case::one(1)]
+    #[case::sha_block_minus_1(63)]
+    #[case::sha_block(64)]
+    #[case::sha_block_plus_1(65)]
+    #[case::page_minus_1(4095)]
+    #[case::page_exact(4096)]
+    #[case::page_plus_1(4097)]
+    fn c1_streamed_digest_matches_frozen_reference(#[case] payload_len: usize) {
+        let data: Vec<u8> = (0..payload_len).map(|i| ((i * 37 + 11) & 0xff) as u8).collect();
+        let acc1 = OwnedAccountRecord {
+            record: AccountRecord {
+                key: [0x11; 32],
+                owner: [0x22; 32],
+                lamports: 12345,
+                rent_epoch: 7,
+                // Deliberately non-zero offset to verify zero-offset canonicalization.
+                data_offset: 8192,
+                data_len: data.len() as u64,
+                last_write_slot: 100,
+                last_write_bank_id: 100,
+                write_version: 55,
+                baseline_observed_slot: 0,
+                baseline_observed_bank_id: 0,
+                covered_observed_seq: 999,
+                signature: [0x33; 64],
+                data_sha256: raw_sha256(&data),
+                state: AccountState::Present,
+                source_kind: AccountSourceKind::CommittedStore,
+                executable: payload_len % 2 == 1,
+                flags: ACCOUNT_FLAG_LAST_WRITE_PAIR
+                    | ACCOUNT_FLAG_WRITE_VERSION
+                    | ACCOUNT_FLAG_SIGNATURE,
+            },
+            data: data.clone(),
+        };
+        let acc_absent = OwnedAccountRecord {
+            record: AccountRecord {
+                key: [0x44; 32],
+                owner: [0u8; 32],
+                lamports: 0,
+                rent_epoch: 0,
+                data_offset: 0,
+                data_len: 0,
+                last_write_slot: 0,
+                last_write_bank_id: 0,
+                write_version: 0,
+                baseline_observed_slot: 99,
+                baseline_observed_bank_id: 99,
+                covered_observed_seq: 0,
+                signature: [0u8; 64],
+                data_sha256: EMPTY_DATA_SHA256,
+                state: AccountState::Absent,
+                source_kind: AccountSourceKind::FinalizedRpc,
+                executable: false,
+                flags: ACCOUNT_FLAG_BASELINE_PAIR,
+            },
+            data: Vec::new(),
+        };
+
+        // Empty slices match reference.
+        assert_eq!(
+            compute_account_map_digest(&[]).expect("empty map"),
+            ref_account_map_digest(&[])
+        );
+        assert_eq!(compute_delta_digest(&[]).expect("empty delta"), ref_delta_digest(&[]));
+        assert_eq!(
+            compute_account_events_digest(&[]).expect("empty events"),
+            ref_account_events_digest(&[])
+        );
+        assert_eq!(
+            compute_baselines_digest(&[]).expect("empty baselines"),
+            ref_baselines_digest(&[])
+        );
+        assert_eq!(
+            compute_key_counts_digest(&[]).expect("empty counts"),
+            ref_key_counts_digest(&[])
+        );
+        assert_eq!(compute_manifest_digest(&[]).expect("empty manifest"), ref_manifest_digest(&[]));
+        assert_eq!(hash_transactions(&[]).expect("empty tx"), ref_hash_transactions(&[]));
+        assert_eq!(hash_entries(&[]).expect("empty entries"), ref_hash_entries(&[]));
+
+        // Non-empty slices match reference byte-for-byte.
+        let accounts = vec![acc1.clone(), acc_absent];
+        assert_eq!(
+            compute_canonical_account_digest(&acc1).expect("canon acc"),
+            domain_hash("account", &encode_canonical_account(&acc1))
+        );
+        assert_eq!(
+            compute_account_map_digest(&accounts).expect("map"),
+            ref_account_map_digest(&accounts)
+        );
+        assert_eq!(compute_delta_digest(&accounts).expect("delta"), ref_delta_digest(&accounts));
+
+        // Duplicate account events with seq override (input covered_observed_seq = 999,
+        // events rewrite to 1001 and 1005).
+        let events = vec![(1001, 50_000, acc1.clone()), (1005, 51_000, acc1.clone())];
+        assert_eq!(
+            compute_account_events_digest(&events).expect("events"),
+            ref_account_events_digest(&events)
+        );
+
+        // Baselines with deliberately non-zero request/response offsets.
+        let req = if data.is_empty() { b"{}".to_vec() } else { data.clone() };
+        let mut resp = req.clone();
+        resp.push(b'!');
+        let baselines = vec![OwnedBaselineBatch {
+            record: BaselineBatchRecord {
+                batch_id: 0,
+                context_slot: 98,
+                resolved_bank_id: 98,
+                first_key_index: 0,
+                key_count: 2,
+                request_offset: 4096,
+                request_len: req.len() as u64,
+                response_offset: 8192,
+                response_len: resp.len() as u64,
+                request_sha256: raw_sha256(&req),
+                response_sha256: raw_sha256(&resp),
+            },
+            raw_request: req,
+            raw_response: resp,
+        }];
+        assert_eq!(
+            compute_baselines_digest(&baselines).expect("baselines"),
+            ref_baselines_digest(&baselines)
+        );
+
+        let counts = vec![
+            KeyCountRecord {
+                key: [0x11; 32],
+                admitted: 2,
+                retained: 2,
+                last_ingress_seq: 1005,
+                selected_write_version: 55,
+            },
+            KeyCountRecord {
+                key: [0x44; 32],
+                admitted: 0,
+                retained: 0,
+                last_ingress_seq: 0,
+                selected_write_version: 0,
+            },
+        ];
+        assert_eq!(
+            compute_key_counts_digest(&counts).expect("counts"),
+            ref_key_counts_digest(&counts)
+        );
+
+        let manifest = vec![
+            ManifestEntry {
+                key: [0x11; 32],
+                roles: 1,
+                max_data_len: 8192,
+                presence_policy: PresencePolicy::MustPresent,
+                source_class: SourceClass::AmmState,
+            },
+            ManifestEntry {
+                key: [0x44; 32],
+                roles: 2,
+                max_data_len: 0,
+                presence_policy: PresencePolicy::AllowProvenAbsent,
+                source_class: SourceClass::ExternalDependency,
+            },
+        ];
+        assert_eq!(
+            compute_manifest_digest(&manifest).expect("manifest"),
+            ref_manifest_digest(&manifest)
+        );
+
+        let txs = vec![(0, [0xaa; 64], false, false), (1, [0xbb; 64], true, true)];
+        assert_eq!(hash_transactions(&txs).expect("txs"), ref_hash_transactions(&txs));
+        let ents = vec![(0, 0, 2, 10, [0xcc; 32]), (1, 2, 0, 5, [0xdd; 32])];
+        assert_eq!(hash_entries(&ents).expect("ents"), ref_hash_entries(&ents));
+    }
+
+    #[test]
+    fn c1_domain_hasher_fails_closed_on_length_mismatch() {
+        let mut h = DomainHasher::new("test", 10);
+        h.update(&[1u8; 5]).expect("partial update");
+        let err = h.finalize().expect_err("under-written stream must fail closed");
+        assert!(matches!(
+            err,
+            PublicationError::InvalidLength {
+                section: "domain_hash_stream",
+                expected: 10,
+                actual: 5
+            }
+        ));
     }
 }

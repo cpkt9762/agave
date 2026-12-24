@@ -40,6 +40,76 @@ pub fn domain_hash(tag: &str, bytes: &[u8]) -> [u8; 32] {
     hasher.finalize().into()
 }
 
+/// Incremental streaming domain-separated SHA-256 hasher for `lsb-shm-v2.0` (§2.1.8).
+///
+/// Produces byte-for-byte identical digests to [`domain_hash`] without concatenating payloads
+/// into intermediate heap buffers. Tracks exact written byte counts so any framing mismatch
+/// fails closed instead of silently returning a wrong digest.
+pub(crate) struct DomainHasher {
+    hasher: Sha256,
+    expected_len: u64,
+    written_len: u64,
+}
+
+impl DomainHasher {
+    /// Initializes `SHA256("LSB2/" || tag || 0x00 || u64_le(expected_len))`.
+    #[must_use]
+    pub(crate) fn new(tag: &str, expected_len: u64) -> Self {
+        let mut hasher = Sha256::new();
+        hasher.update(DOMAIN_PREFIX);
+        hasher.update(tag.as_bytes());
+        hasher.update([0u8]);
+        hasher.update(expected_len.to_le_bytes());
+        Self { hasher, expected_len, written_len: 0 }
+    }
+
+    /// Feeds raw bytes into the domain-separated payload stream.
+    pub(crate) fn update(&mut self, bytes: &[u8]) -> Result<(), PublicationError> {
+        let len = usize_to_u64(bytes.len(), "domain_hasher_update")?;
+        self.written_len = self
+            .written_len
+            .checked_add(len)
+            .ok_or(PublicationError::ArithmeticOverflow { context: "domain_hasher_update" })?;
+        self.hasher.update(bytes);
+        Ok(())
+    }
+
+    /// Feeds `F(bytes) = u64_le(len(bytes)) || bytes` into the payload stream.
+    pub(crate) fn update_framed(&mut self, bytes: &[u8]) -> Result<(), PublicationError> {
+        let len = usize_to_u64(bytes.len(), "domain_hasher_framed")?;
+        self.update(&len.to_le_bytes())?;
+        self.update(bytes)
+    }
+
+    /// Feeds `F(head || tail) = u64_le(len(head) + len(tail)) || head || tail`.
+    pub(crate) fn update_framed_parts(&mut self, parts: &[&[u8]]) -> Result<(), PublicationError> {
+        let mut item_len: u64 = 0;
+        for part in parts {
+            let len = usize_to_u64(part.len(), "domain_hasher_framed_parts")?;
+            item_len = item_len.checked_add(len).ok_or(PublicationError::ArithmeticOverflow {
+                context: "domain_hasher_framed_parts",
+            })?;
+        }
+        self.update(&item_len.to_le_bytes())?;
+        for part in parts {
+            self.update(part)?;
+        }
+        Ok(())
+    }
+
+    /// Finalizes the digest, failing closed if the total streamed bytes differ from `expected_len`.
+    pub(crate) fn finalize(self) -> Result<[u8; 32], PublicationError> {
+        if self.written_len != self.expected_len {
+            return Err(PublicationError::InvalidLength {
+                section: "domain_hash_stream",
+                expected: self.expected_len,
+                actual: self.written_len,
+            });
+        }
+        Ok(self.hasher.finalize().into())
+    }
+}
+
 /// Computes `H(tag, parts...)` without concatenating into an intermediate buffer.
 pub fn domain_hash_parts(tag: &str, parts: &[&[u8]]) -> Result<[u8; 32], PublicationError> {
     let mut total_len: u64 = 0;
@@ -49,15 +119,11 @@ pub fn domain_hash_parts(tag: &str, parts: &[&[u8]]) -> Result<[u8; 32], Publica
             .checked_add(len)
             .ok_or(PublicationError::ArithmeticOverflow { context: "domain_hash_parts" })?;
     }
-    let mut hasher = Sha256::new();
-    hasher.update(DOMAIN_PREFIX);
-    hasher.update(tag.as_bytes());
-    hasher.update([0u8]);
-    hasher.update(total_len.to_le_bytes());
+    let mut hasher = DomainHasher::new(tag, total_len);
     for part in parts {
-        hasher.update(part);
+        hasher.update(part)?;
     }
-    Ok(hasher.finalize().into())
+    hasher.finalize()
 }
 
 /// Appends length-prefixed framing `F(x) = u64_le(len(x)) || x` into `out`.
@@ -493,17 +559,22 @@ pub fn hash_transactions(
     entries: &[(u64, [u8; 64], bool, bool)],
 ) -> Result<[u8; 32], PublicationError> {
     let count = usize_to_u64(entries.len(), "hash_transactions")?;
-    let mut buf = Vec::with_capacity(8 + entries.len().saturating_mul(82));
-    buf.extend_from_slice(&count.to_le_bytes());
+    let framed_item_len = 8u64 + 74u64;
+    let body_len = count
+        .checked_mul(framed_item_len)
+        .and_then(|v| v.checked_add(8))
+        .ok_or(PublicationError::ArithmeticOverflow { context: "hash_transactions" })?;
+    let mut hasher = DomainHasher::new("transactions", body_len);
+    hasher.update(&count.to_le_bytes())?;
     for (index, signature, is_vote, failed) in entries {
         let mut item = [0u8; 74];
         item[0..8].copy_from_slice(&index.to_le_bytes());
         item[8..72].copy_from_slice(signature);
         item[72] = u8::from(*is_vote);
         item[73] = u8::from(*failed);
-        push_framed(&mut buf, &item)?;
+        hasher.update_framed(&item)?;
     }
-    Ok(domain_hash("transactions", &buf))
+    hasher.finalize()
 }
 
 /// Computes `H("entries", ...)` for `(index, starting_tx, executed_tx, num_hashes, hash)` tuples.
@@ -511,8 +582,13 @@ pub fn hash_entries(
     entries: &[(u64, u64, u64, u64, [u8; 32])],
 ) -> Result<[u8; 32], PublicationError> {
     let count = usize_to_u64(entries.len(), "hash_entries")?;
-    let mut buf = Vec::with_capacity(8 + entries.len().saturating_mul(72));
-    buf.extend_from_slice(&count.to_le_bytes());
+    let framed_item_len = 8u64 + 64u64;
+    let body_len = count
+        .checked_mul(framed_item_len)
+        .and_then(|v| v.checked_add(8))
+        .ok_or(PublicationError::ArithmeticOverflow { context: "hash_entries" })?;
+    let mut hasher = DomainHasher::new("entries", body_len);
+    hasher.update(&count.to_le_bytes())?;
     for (index, start_tx, exec_tx, num_hashes, hash) in entries {
         let mut item = [0u8; 64];
         item[0..8].copy_from_slice(&index.to_le_bytes());
@@ -520,9 +596,9 @@ pub fn hash_entries(
         item[16..24].copy_from_slice(&exec_tx.to_le_bytes());
         item[24..32].copy_from_slice(&num_hashes.to_le_bytes());
         item[32..64].copy_from_slice(hash);
-        push_framed(&mut buf, &item)?;
+        hasher.update_framed(&item)?;
     }
-    Ok(domain_hash("entries", &buf))
+    hasher.finalize()
 }
 
 /// Computes `H("footer", footer_prost_bytes)` per spec §2.1.8.
