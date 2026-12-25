@@ -2056,3 +2056,217 @@ fn p1_14_default_public_api_rejects_forged_completion_checks() {
         .expect_err("completion with checks != 0x1ff must be rejected");
     assert!(matches!(err, PublicationError::InvalidCompletionRecord { .. }));
 }
+
+#[cfg(feature = "test-util")]
+#[test]
+fn rw3_a1_serial_and_parallel_decode_equivalence_over_corpus() {
+    let assert_same_decode = |label: &str, buf: &[u8]| {
+        let serial = PublicationCodec::decode_serial(buf);
+        let parallel = PublicationCodec::decode(buf);
+        match (serial, parallel) {
+            (Ok(s_page), Ok(p_page)) => {
+                assert_eq!(s_page, p_page, "{label}: Ok(ValidatedPage) mismatch");
+            }
+            (Err(s_err), Err(p_err)) => {
+                assert_eq!(
+                    format!("{s_err:?}"),
+                    format!("{p_err:?}"),
+                    "{label}: Err Debug mismatch"
+                );
+                assert_eq!(s_err.to_string(), p_err.to_string(), "{label}: Err Display mismatch");
+            }
+            (s, p) => panic!("{label}: serial={s:?} vs parallel={p:?}"),
+        }
+    };
+
+    // Valid golden fixtures: BootstrapRoot and Descendant.
+    let boot = read_fixture("G8-bootstrap.bin");
+    let desc = read_fixture("G8-descendant.bin");
+    assert_same_decode("valid_g8_bootstrap", &boot);
+    assert_same_decode("valid_g8_descendant", &desc);
+
+    // Build full negative corpus covering every existing malformed-input case.
+    let mut cases: Vec<(&'static str, Vec<u8>)> = Vec::new();
+
+    cases.push(("truncated_short_header", vec![0u8; 64]));
+    {
+        let mut v1 = vec![0u8; 4096];
+        v1[0..8].copy_from_slice(&SHM_MAGIC.to_le_bytes());
+        cases.push(("v1_magic", v1));
+    }
+
+    let mut add_case = |name: &'static str, mutate: &dyn Fn(&mut Vec<u8>)| {
+        let mut buf = boot.clone();
+        mutate(&mut buf);
+        cases.push((name, buf));
+    };
+
+    add_case("major_v1", &|b| {
+        b[8..10].copy_from_slice(&1u16.to_le_bytes());
+        recompute_outer_digests(b);
+    });
+    add_case("minor_v1", &|b| {
+        b[10..12].copy_from_slice(&1u16.to_le_bytes());
+        recompute_outer_digests(b);
+    });
+    add_case("source_unknown_flag", &|b| {
+        b[516..520].copy_from_slice(&0x03u32.to_le_bytes());
+        recompute_outer_digests(b);
+    });
+    add_case("source_unset_runtime_profile", &|b| {
+        b[516..520].copy_from_slice(&0u32.to_le_bytes());
+        recompute_outer_digests(b);
+    });
+    add_case("header_reserved_nonzero", &|b| {
+        b[244] = 1;
+        recompute_outer_digests(b);
+    });
+    add_case("bank_reserved_nonzero", &|b| {
+        b[1240] = 0xff;
+        recompute_outer_digests(b);
+    });
+    add_case("account_reserved_nonzero", &|b| {
+        b[2112 + 244] = 1;
+        recompute_outer_digests(b);
+    });
+    add_case("completion_reserved_nonzero", &|b| {
+        b[1280 + 496] = 1;
+        recompute_outer_digests(b);
+    });
+    add_case("account_unset_signature_nonzero", &|b| {
+        b[2112 + 144] = 0xaa;
+        recompute_outer_digests(b);
+    });
+    add_case("blob_len_overflow", &|b| {
+        b[112..120].copy_from_slice(&u64::MAX.to_le_bytes());
+        recompute_outer_digests(b);
+    });
+    add_case("aliased_account_offset", &|b| {
+        let acc2_off = 2112 + 2 * 256;
+        b[acc2_off + 80..acc2_off + 88].copy_from_slice(&3456u64.to_le_bytes());
+        recompute_outer_digests(b);
+    });
+    add_case("non_canonical_gap_offset", &|b| {
+        let acc2_off = 2112 + 2 * 256;
+        b[acc2_off + 80..acc2_off + 88].copy_from_slice(&3584u64.to_le_bytes());
+        recompute_outer_digests(b);
+    });
+    add_case("trailing_garbage_in_page_pad", &|b| {
+        b[8000] = 0x42;
+        recompute_outer_digests(b);
+    });
+    add_case("truncated_file_length", &|b| {
+        b.truncate(8192 - 64);
+    });
+    add_case("header_sha256_tamper", &|b| {
+        b[192] ^= 0x01;
+    });
+    add_case("body_sha256_tamper", &|b| {
+        b[512 + 240] ^= 0x01;
+    });
+    add_case("source_digest_tamper", &|b| {
+        b[264] ^= 0x01;
+        recompute_outer_digests(b);
+    });
+    add_case("account_data_sha256_tamper", &|b| {
+        b[2112 + 208] ^= 0x01;
+        recompute_outer_digests(b);
+    });
+    add_case("publication_id_tamper", &|b| {
+        b[256 + 224] ^= 0x01;
+        recompute_outer_digests(b);
+    });
+    add_case("key_counts_digest_tamper", &|b| {
+        b[1280 + 176] ^= 0x01;
+        recompute_outer_digests(b);
+    });
+    add_case("duplicate_manifest_key", &|b| {
+        let k0 = b[1920..1952].to_vec();
+        b[1920 + 64..1920 + 96].copy_from_slice(&k0);
+        recompute_outer_digests(b);
+    });
+    add_case("account_key_mismatch", &|b| {
+        b[2112] ^= 0x01;
+        recompute_outer_digests(b);
+    });
+    add_case("forged_completion_checks", &|b| {
+        b[1284..1288].copy_from_slice(&0x1feu32.to_le_bytes());
+        let new_comp_digest = domain_hash("completion", &b[1280..1280 + 512]);
+        b[256 + 104..256 + 136].copy_from_slice(&new_comp_digest);
+        let new_pub_id = domain_hash("publication", &b[256..256 + 224]);
+        b[256 + 224..256 + 256].copy_from_slice(&new_pub_id);
+        recompute_outer_digests(b);
+    });
+    add_case("path_proof_huge_node_count", &|b| {
+        let hdr = decode_header(&b[..GEN_HEADER_LEN]).expect("decode header");
+        let path_off = hdr.normalization_path_offset as usize;
+        let path_len = hdr.normalization_path_len as usize;
+        b[240..244].copy_from_slice(&u32::MAX.to_le_bytes());
+        b[path_off..path_off + 8].copy_from_slice(&u64::from(u32::MAX).to_le_bytes());
+        let new_path_digest = domain_hash("path", &b[path_off..path_off + path_len]);
+        let cov_bl: [u8; 32] = b[768 + 128..768 + 160].try_into().expect("bl");
+        let pub_map: [u8; 32] = b[256 + 136..256 + 168].try_into().expect("map");
+        let mut br_in = [0u8; 96];
+        br_in[0..32].copy_from_slice(&cov_bl);
+        br_in[32..64].copy_from_slice(&new_path_digest);
+        br_in[64..96].copy_from_slice(&pub_map);
+        let new_br = domain_hash("baseline-root", &br_in);
+        b[1280 + 144..1280 + 176].copy_from_slice(&new_br);
+        b[1280 + 432..1280 + 464].copy_from_slice(&new_path_digest);
+        let new_comp = domain_hash("completion", &b[1280..1280 + 512]);
+        b[256 + 104..256 + 136].copy_from_slice(&new_comp);
+        let new_pid = domain_hash("publication", &b[256..256 + 224]);
+        b[256 + 224..256 + 256].copy_from_slice(&new_pid);
+        recompute_outer_digests(b);
+    });
+
+    // Combined-fault precedence cases: header > body > record errors.
+    add_case("combined_header_and_body_error", &|b| {
+        b[192] ^= 0x01; // header_sha256
+        b[516..520].copy_from_slice(&0x03u32.to_le_bytes()); // body + record error
+    });
+    add_case("combined_body_and_source_flag_error", &|b| {
+        b[516..520].copy_from_slice(&0x03u32.to_le_bytes());
+    });
+    add_case("combined_body_and_account_reserved_error", &|b| {
+        b[2112 + 244] = 1;
+    });
+    add_case("combined_body_and_account_data_sha_error", &|b| {
+        b[2112 + 208] ^= 0x01;
+    });
+    add_case("combined_body_and_non_canonical_offset_error", &|b| {
+        let acc2_off = 2112 + 2 * 256;
+        b[acc2_off + 80..acc2_off + 88].copy_from_slice(&3584u64.to_le_bytes());
+    });
+    add_case("combined_body_and_tail_padding_error", &|b| {
+        b[8000] = 0x42;
+    });
+
+    for (name, buf) in &cases {
+        assert_same_decode(name, buf);
+    }
+
+    // Explicitly verify precedence invariants on combined faults.
+    let header_and_body =
+        cases.iter().find(|(n, _)| *n == "combined_header_and_body_error").unwrap();
+    assert!(matches!(
+        PublicationCodec::decode(&header_and_body.1),
+        Err(PublicationError::DigestMismatch { section: "header" })
+    ));
+    for name in [
+        "combined_body_and_source_flag_error",
+        "combined_body_and_account_reserved_error",
+        "combined_body_and_account_data_sha_error",
+        "combined_body_and_non_canonical_offset_error",
+        "combined_body_and_tail_padding_error",
+    ] {
+        let (_, buf) = cases.iter().find(|(n, _)| *n == name).unwrap();
+        assert!(
+            matches!(
+                PublicationCodec::decode(buf),
+                Err(PublicationError::DigestMismatch { section: "body" })
+            ),
+            "{name}: parallel decode must return body DigestMismatch before record error"
+        );
+    }
+}

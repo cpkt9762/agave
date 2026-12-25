@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
+pub use crate::publication::codec::AcquirePhaseTimings;
 use crate::publication::codec::{
     PublicationCodec, ReaderDecodeBudget, ValidatedPage, VerifiedReaderBaselines,
     VerifiedSnapshotParts, compute_manifest_digest,
@@ -1412,6 +1413,22 @@ impl PublicationClient {
     ) -> Result<Arc<FrozenExecutionSnapshot>, PublicationError> {
         self.acquire_latest_inner(
             expected,
+            None,
+            #[cfg(any(test, feature = "test-util"))]
+            &mut AcquireHooks::default(),
+        )
+    }
+
+    /// Same as [`Self::acquire_latest`], populating diagnostic monotonic-ns phase timestamps in
+    /// `timings`. Does not log; the default [`Self::acquire_latest`] takes no extra timestamps.
+    pub fn acquire_latest_with_timings(
+        &self,
+        expected: &LsManifest,
+        timings: &mut AcquirePhaseTimings,
+    ) -> Result<Arc<FrozenExecutionSnapshot>, PublicationError> {
+        self.acquire_latest_inner(
+            expected,
+            Some(timings),
             #[cfg(any(test, feature = "test-util"))]
             &mut AcquireHooks::default(),
         )
@@ -1426,7 +1443,7 @@ impl PublicationClient {
         expected: &LsManifest,
         hooks: &mut AcquireHooks<'_>,
     ) -> Result<Arc<FrozenExecutionSnapshot>, PublicationError> {
-        self.acquire_latest_inner(expected, hooks)
+        self.acquire_latest_inner(expected, None, hooks)
     }
 
     #[cfg(any(test, feature = "test-util"))]
@@ -1482,8 +1499,12 @@ impl PublicationClient {
     fn acquire_latest_inner(
         &self,
         expected: &LsManifest,
+        mut timings: Option<&mut AcquirePhaseTimings>,
         #[cfg(any(test, feature = "test-util"))] hooks: &mut AcquireHooks<'_>,
     ) -> Result<Arc<FrozenExecutionSnapshot>, PublicationError> {
+        if let Some(t) = timings.as_deref_mut() {
+            *t = AcquirePhaseTimings::default();
+        }
         if self.health.control.manifest_digest() != expected.manifest_digest() {
             self.clear_cached_state(false);
             return Err(PublicationError::ManifestMismatch);
@@ -1502,6 +1523,10 @@ impl PublicationClient {
 
         // At most one retry when head advances before Pin and returns PublicationGone (§2.1.7).
         for attempt in 0..2 {
+            if let Some(t) = timings.as_deref_mut() {
+                *t = AcquirePhaseTimings::default();
+                t.acquire_start_mono_ns = monotonic_now_ns().ok();
+            }
             let ctrl_before = self.health.control.read_snapshot();
             if let Err(err) = self.validate_control_before_pin(&ctrl_before) {
                 if matches!(
@@ -1537,6 +1562,9 @@ impl PublicationClient {
                     Err(err) => return Err(err),
                 }
             };
+            if let Some(t) = timings.as_deref_mut() {
+                t.pin_ack_mono_ns = monotonic_now_ns().ok();
+            }
 
             #[cfg(any(test, feature = "test-util"))]
             if let Some(cb) = hooks.after_pin.as_mut() {
@@ -1576,6 +1604,9 @@ impl PublicationClient {
                 self.release_pin_best_effort(pin_ack.pin_id);
                 return Err(err);
             }
+            if let Some(t) = timings.as_deref_mut() {
+                t.copy_done_mono_ns = monotonic_now_ns().ok();
+            }
 
             #[cfg(any(test, feature = "test-util"))]
             if let Some(cb) = hooks.after_copy.as_mut() {
@@ -1593,6 +1624,7 @@ impl PublicationClient {
                 match PublicationCodec::decode_for_snapshot_with_budget(
                     &scratch.buf,
                     &mut decode_budget,
+                    timings.as_deref_mut(),
                 ) {
                     Ok(v) => v,
                     Err(err) => {
@@ -1671,6 +1703,9 @@ impl PublicationClient {
                 self.release_pin_best_effort(pin_ack.pin_id);
                 return Err(err);
             }
+            if let Some(t) = timings.as_deref_mut() {
+                t.snapshot_built_mono_ns = monotonic_now_ns().ok();
+            }
 
             #[cfg(any(test, feature = "test-util"))]
             if let Some(cb) = hooks.before_release_pin.as_mut() {
@@ -1691,6 +1726,9 @@ impl PublicationClient {
                     drop(scratch);
                     return Err(err);
                 }
+            }
+            if let Some(t) = timings.as_deref_mut() {
+                t.release_pin_done_mono_ns = monotonic_now_ns().ok();
             }
 
             // Atomically commit the snapshot, return the reusable scratch buffer to the bounded
@@ -4139,6 +4177,508 @@ mod tests {
         assert!(
             matches!(err2, PublicationError::DigestMismatch { section: "baseline_request" }),
             "mode={mode}: expected DigestMismatch(baseline_request) before DigestMismatch(baselines), got {err2:?}"
+        );
+    }
+
+    #[rstest]
+    fn rw3_a0_acquire_latest_with_timings_populates_monotonic_phases() {
+        let limits = Limits::hard_limits();
+        let boot = make_c6_c7_bootstrap_inputs(limits, vec![0x33; 64]);
+        let sandbox = ReaderSandbox::new("rw3a0tm");
+        let socket_path = sandbox.path().join("c.sock");
+        let writer = PublicationWriter::create(PublicationWriterConfig {
+            data_root: sandbox.path().join("d"),
+            socket_path: socket_path.clone(),
+            source: boot.source,
+            limits: boot.limits,
+            coverage_epoch: boot.coverage_epoch,
+            manifest: boot.manifest.clone(),
+            consumer_uid: current_euid(),
+            initial_heartbeat_mono_ns: monotonic_now_ns().expect("monotonic clock"),
+        })
+        .expect("create writer");
+        sync_watermarks(&writer, &boot);
+        let manifest = LsManifest::new(boot.manifest.clone(), &boot.limits).expect("manifest");
+        let gen1_pub = writer.publish(prepare_inputs(boot.clone())).expect("publish gen 1");
+        let gen2 =
+            make_c6_c7_descendant_inputs(&boot, 2, 101, gen1_pub.publication_id, vec![0x44; 128]);
+
+        let cfg = PublicationClientConfig::with_defaults(
+            writer.coverage_dir().to_path_buf(),
+            socket_path,
+            boot.source.source_uuid,
+            boot.source.os_boot_id,
+            boot.coverage_epoch,
+        );
+        let client = PublicationClient::connect(cfg).expect("connect");
+
+        let assert_all_populated_and_ordered = |t: &super::AcquirePhaseTimings, label: &str| {
+            let start = t.acquire_start_mono_ns.expect("acquire_start_mono_ns");
+            let pin = t.pin_ack_mono_ns.expect("pin_ack_mono_ns");
+            let copy = t.copy_done_mono_ns.expect("copy_done_mono_ns");
+            let hb = t.header_body_digest_done_mono_ns.expect("header_body_digest_done_mono_ns");
+            let rec_start = t.records_start_mono_ns.expect("records_start_mono_ns");
+            let rec = t.records_accounts_done_mono_ns.expect("records_accounts_done_mono_ns");
+            let base = t.baselines_done_mono_ns.expect("baselines_done_mono_ns");
+            let map = t.account_map_digest_done_mono_ns.expect("account_map_digest_done_mono_ns");
+            let built = t.snapshot_built_mono_ns.expect("snapshot_built_mono_ns");
+            let rel = t.release_pin_done_mono_ns.expect("release_pin_done_mono_ns");
+
+            assert!(start > 0, "{label}: start must be > 0");
+            assert!(start <= pin, "{label}: start <= pin");
+            assert!(pin <= copy, "{label}: pin <= copy");
+            assert!(copy <= hb, "{label}: copy <= header_body_digest");
+            assert!(copy <= rec_start, "{label}: copy <= records_start");
+            assert!(rec_start <= rec, "{label}: records_start <= records_accounts");
+            assert!(rec <= base, "{label}: records_accounts <= baselines");
+            assert!(base <= map, "{label}: baselines <= account_map_digest");
+            assert!(hb <= built, "{label}: header_body_digest <= snapshot_built");
+            assert!(map <= built, "{label}: account_map_digest <= snapshot_built");
+            assert!(built <= rel, "{label}: snapshot_built <= release_pin");
+        };
+
+        // Cold acquire populates all phase timings.
+        let mut timings = super::AcquirePhaseTimings::default();
+        let snap1 =
+            client.acquire_latest_with_timings(&manifest, &mut timings).expect("cold acquire");
+        assert_all_populated_and_ordered(&timings, "cold");
+        assert!(client.has_warm_baseline_cache_for_test());
+        drop(snap1);
+
+        // Warm acquire on Descendant populates fresh phase timings.
+        writer.publish(prepare_inputs(gen2)).expect("publish gen 2");
+        let prev_rel = timings.release_pin_done_mono_ns.expect("prev release");
+        let snap2 =
+            client.acquire_latest_with_timings(&manifest, &mut timings).expect("warm acquire");
+        assert_all_populated_and_ordered(&timings, "warm");
+        assert!(timings.acquire_start_mono_ns.expect("warm start") >= prev_rel);
+        drop(snap2);
+
+        // Reusing timings on an early manifest mismatch resets stale values to None.
+        let mut wrong_entries = boot.manifest.clone();
+        wrong_entries[0].max_data_len += 64;
+        let wrong_manifest = LsManifest::new(wrong_entries, &boot.limits).expect("wrong manifest");
+        let err = client
+            .acquire_latest_with_timings(&wrong_manifest, &mut timings)
+            .expect_err("wrong manifest must fail");
+        assert!(matches!(err, PublicationError::ManifestMismatch));
+        assert_eq!(timings, super::AcquirePhaseTimings::default());
+
+        client.disconnect().expect("disconnect");
+    }
+
+    #[rstest]
+    #[case::full_page("full_page")]
+    #[case::cold_cache("cold_cache")]
+    #[case::warm_cache("warm_cache")]
+    fn rw3_a1_combined_body_and_record_fault_reports_body_first(#[case] mode: &str) {
+        let limits = Limits::hard_limits();
+        let boot = make_c6_c7_bootstrap_inputs(limits, vec![0x11; 16]);
+        let boot_pub = VerifiedPublication::verify(boot.clone()).expect("verify gen 1");
+        let (gen1_bytes, boot_page) = boot_pub.into_parts();
+        let gen1_pub_id = boot_page.identity().publication_id;
+
+        let gen2_inputs = make_c6_c7_descendant_inputs(&boot, 2, 101, gen1_pub_id, vec![0x22; 128]);
+        let gen2_pub = VerifiedPublication::verify(gen2_inputs).expect("verify gen 2");
+        let (gen2_bytes, gen2_page) = gen2_pub.into_parts();
+
+        let acc0_off = gen2_page.header().accounts_offset as usize;
+        let bl_table_off = gen2_page.header().baseline_offset as usize;
+        let bl0_req_off = gen2_page.baselines()[0].record.request_offset as usize;
+        let bl0_resp_off = gen2_page.baselines()[0].record.response_offset as usize;
+
+        let (_parts1, opt_cache) =
+            PublicationCodec::decode_for_snapshot(&gen1_bytes, None, usize::MAX)
+                .expect("cold decode gen 1");
+        let warm_cache = opt_cache.expect("warm cache built from gen 1");
+
+        // Each mutation corrupts a body record WITHOUT resealing header.body_sha256 so BOTH
+        // body SHA and record/baseline validation fail. Body DigestMismatch must win in both
+        // serial and parallel paths across full_page, cold_cache, and warm_cache.
+        let mut faults: Vec<(&str, Vec<u8>)> = Vec::new();
+        {
+            let mut b = gen2_bytes.clone();
+            b[acc0_off + 208] ^= 0x01; // account_data_sha256 mismatch + body mismatch
+            faults.push(("account_data_sha", b));
+        }
+        {
+            let mut b = gen2_bytes.clone();
+            b[bl0_req_off] ^= 0xff; // baseline_request mismatch + body mismatch
+            faults.push(("baseline_request", b));
+        }
+        {
+            let mut b = gen2_bytes.clone();
+            b[bl0_resp_off] ^= 0xff; // baseline_response mismatch + body mismatch
+            faults.push(("baseline_response", b));
+        }
+        {
+            let mut b = gen2_bytes.clone();
+            b[bl_table_off + 16] ^= 0x01; // baseline resolved_bank_id mismatch + body mismatch
+            faults.push(("baseline_record", b));
+        }
+
+        for (label, buf) in &faults {
+            let (s_err, p_err) = match mode {
+                "full_page" => (
+                    PublicationCodec::decode_serial(buf).expect_err("serial full_page"),
+                    PublicationCodec::decode(buf).expect_err("parallel full_page"),
+                ),
+                "cold_cache" => (
+                    PublicationCodec::decode_for_snapshot_serial(buf, None, usize::MAX)
+                        .expect_err("serial cold"),
+                    PublicationCodec::decode_for_snapshot(buf, None, usize::MAX)
+                        .expect_err("parallel cold"),
+                ),
+                "warm_cache" => (
+                    PublicationCodec::decode_for_snapshot_serial(buf, Some(&warm_cache), 0)
+                        .expect_err("serial warm"),
+                    PublicationCodec::decode_for_snapshot(buf, Some(&warm_cache), 0)
+                        .expect_err("parallel warm"),
+                ),
+                other => panic!("unknown mode: {other}"),
+            };
+            assert!(
+                matches!(s_err, PublicationError::DigestMismatch { section: "body" }),
+                "mode={mode} fault={label}: serial expected body DigestMismatch, got {s_err:?}"
+            );
+            assert!(
+                matches!(p_err, PublicationError::DigestMismatch { section: "body" }),
+                "mode={mode} fault={label}: parallel expected body DigestMismatch, got {p_err:?}"
+            );
+            assert_eq!(format!("{s_err:?}"), format!("{p_err:?}"));
+        }
+
+        // Combined body corruption + tight AcquireDecodeBudget (ResourceLimit on reserve_accounts):
+        // body DigestMismatch must still win AND reserved_bytes must return cleanly to 0.
+        if mode != "full_page" {
+            use super::{
+                AcquireDecodeBudget, CachedReaderBaselines, ReaderCacheBudgetTicket,
+                RetainedViewsState,
+            };
+            use std::sync::Mutex;
+
+            let mut b = gen2_bytes;
+            b[bl0_req_off] ^= 0xff;
+            let state = Arc::new(Mutex::new(RetainedViewsState::default()));
+            if mode == "warm_cache" {
+                let mut g = state.lock().expect("lock");
+                let cap = warm_cache.capacity_bytes();
+                g.cache_bytes = cap;
+                g.baseline_cache = Some(Arc::new(CachedReaderBaselines {
+                    inner: warm_cache,
+                    _accounting: ReaderCacheBudgetTicket::new(&state, cap),
+                }));
+            }
+            // Cap = 1 byte forces reserve_accounts to return ResourceLimit.
+            let mut budget = AcquireDecodeBudget::new(&state, 1);
+            let err = PublicationCodec::decode_for_snapshot_with_budget(&b, &mut budget, None)
+                .expect_err("tight budget + body corruption must fail");
+            drop(budget);
+            assert!(
+                matches!(err, PublicationError::DigestMismatch { section: "body" }),
+                "mode={mode}: body DigestMismatch must beat ResourceLimit, got {err:?}"
+            );
+            let g = state.lock().expect("lock");
+            assert_eq!(g.reserved_bytes, 0, "mode={mode}: reserved_bytes must be 0 after drop");
+        }
+    }
+
+    #[test]
+    fn rw3_a1_serial_vs_parallel_full_scale_measurement() {
+        use crate::publication::codec::compute_account_events_digest;
+        use crate::publication::identity::{hash_entries, hash_transactions};
+        use crate::publication::layout::{
+            ACCOUNT_FLAG_LAST_WRITE_PAIR, ACCOUNT_FLAG_WRITE_VERSION, BANK_FLAG_PARENT_ID_PRESENT,
+            COVERAGE_FLAG_FULL_MANIFEST_PRE_DROP, SOURCE_FLAG_RUNTIME_PROFILE_PRESENT,
+        };
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        // Matches TSW full-scale proportions from LSB-ACQ-ANALYSIS.md:
+        // 3466 keys, 315 baseline batches, 1600 tick/bin-sized 10,240 B accounts,
+        // ~16.75 MiB account data, ~23.05 MiB baseline raw data, ~41.24 MiB file.
+        const KEYS: usize = 3466;
+        const BATCHES: usize = 315;
+        const ARRAYS: usize = 1600;
+        const DATA_BYTES: usize = 16_750_000;
+        const BASELINE_BYTES: usize = 23_047_411;
+
+        let make_scale_inputs = |generation: u64, parent: [u8; 32]| -> PublicationInputs {
+            let slot = 99 + generation;
+            let seq = slot * 10 + 2;
+            let bank = BankRecord {
+                slot,
+                bank_id: slot,
+                parent_slot: slot - 1,
+                parent_bank_id: slot - 1,
+                flags: BANK_FLAG_PARENT_ID_PRESENT,
+                last_blockhash: [slot as u8; 32],
+                parent_last_blockhash: [(slot - 1) as u8; 32],
+                bank_hash: [0; 32],
+                footer_digest: [0; 32],
+                created_seq: seq - 1,
+                processed_seq: seq + 2,
+                blockmeta_seq: seq + 1,
+                created_mono_ns: (seq - 1) * 1000,
+                processed_mono_ns: (seq + 2) * 1000,
+                blockmeta_mono_ns: (seq + 1) * 1000,
+            };
+            let source = SourceRecord {
+                major: FORMAT_MAJOR,
+                minor: FORMAT_MINOR,
+                flags: SOURCE_FLAG_RUNTIME_PROFILE_PRESENT,
+                source_uuid: [0x21; 16],
+                os_boot_id: [0x22; 16],
+                genesis_hash: [0x23; 32],
+                validator_identity: [0x24; 32],
+                validator_git: [0x25; 20],
+                plugin_git: [0x26; 20],
+                build_manifest_hash: [0x27; 32],
+                runtime_profile_hash: [0x28; 32],
+                deployment_binding_hash: [0x29; 32],
+                source_start_mono_ns: 1,
+            };
+            let regular_small = KEYS - 1 - ARRAYS;
+            let initial_total = 40 + ARRAYS * 10_240 + regular_small * 165;
+            let extra = DATA_BYTES - initial_total;
+            let mut accounts = Vec::with_capacity(KEYS);
+            for i in 0..KEYS {
+                let mut key = [0u8; 32];
+                key[0] = 0x30;
+                key[1..5].copy_from_slice(&(i as u32).to_be_bytes());
+                let is_clock = i == 0;
+                if is_clock {
+                    key = CLOCK_SYSVAR_KEY;
+                }
+                let len = if is_clock {
+                    40
+                } else if i <= ARRAYS {
+                    10_240
+                } else {
+                    165 + if i == KEYS - 1 { extra } else { 0 }
+                };
+                let mut data: Vec<u8> =
+                    (0..len).map(|p| (p.wrapping_mul(7) + i * 13) as u8).collect();
+                if is_clock {
+                    data.clear();
+                    for x in [slot, 0, 1, 1, slot] {
+                        data.extend_from_slice(&x.to_le_bytes());
+                    }
+                }
+                let record = AccountRecord {
+                    key,
+                    owner: SYSVAR_OWNER,
+                    lamports: 1,
+                    rent_epoch: 0,
+                    data_offset: 0,
+                    data_len: len as u64,
+                    last_write_slot: if is_clock { slot } else { 99 },
+                    last_write_bank_id: if is_clock { slot } else { 99 },
+                    write_version: if is_clock { slot } else { 1 },
+                    baseline_observed_slot: 0,
+                    baseline_observed_bank_id: 0,
+                    covered_observed_seq: if is_clock { seq } else { 1 },
+                    signature: [0; 64],
+                    data_sha256: raw_sha256(&data),
+                    state: AccountState::Present,
+                    source_kind: AccountSourceKind::CommittedStore,
+                    executable: false,
+                    flags: ACCOUNT_FLAG_LAST_WRITE_PAIR | ACCOUNT_FLAG_WRITE_VERSION,
+                };
+                accounts.push(OwnedAccountRecord { record, data });
+            }
+            accounts.sort_by_key(|a| a.record.key);
+            let manifest: Vec<_> = accounts
+                .iter()
+                .map(|a| ManifestEntry {
+                    key: a.record.key,
+                    roles: if a.record.key == CLOCK_SYSVAR_KEY { 8192 } else { 1 },
+                    max_data_len: a.data.len() as u64,
+                    presence_policy: PresencePolicy::MustPresent,
+                    source_class: if a.record.key == CLOCK_SYSVAR_KEY {
+                        SourceClass::ProgramAndRuntime
+                    } else {
+                        SourceClass::AmmState
+                    },
+                })
+                .collect();
+            let key_counts: Vec<_> = accounts
+                .iter()
+                .map(|a| {
+                    let is_clock = a.record.key == CLOCK_SYSVAR_KEY;
+                    KeyCountRecord {
+                        key: a.record.key,
+                        admitted: u64::from(is_clock),
+                        retained: u64::from(is_clock),
+                        last_ingress_seq: if is_clock { seq } else { 0 },
+                        selected_write_version: if is_clock { slot } else { 0 },
+                    }
+                })
+                .collect();
+            let delta: Vec<_> =
+                accounts.iter().filter(|a| a.record.key == CLOCK_SYSVAR_KEY).cloned().collect();
+            let events: Vec<_> = delta.iter().cloned().map(|a| (seq, seq * 1000, a)).collect();
+            let limits = Limits::hard_limits();
+            let facts = CompletionFacts {
+                kind: if generation == 1 {
+                    CompletionKind::BootstrapRoot
+                } else {
+                    CompletionKind::Descendant
+                },
+                account_fence_seq: seq + 3,
+                signed_callbacks: 0,
+                null_callbacks: 1,
+                expected_transactions: 0,
+                observed_transactions: 0,
+                expected_entries: 0,
+                observed_entries: 0,
+                first_account_seq: seq,
+                last_account_seq: seq,
+                duplicate_account_callbacks: 0,
+                parent_publication_id: parent,
+                account_events_digest: compute_account_events_digest(&events).expect("events"),
+                transactions_digest: hash_transactions(&[]).expect("txs"),
+                entries_digest: hash_entries(&[]).expect("entries"),
+                first_account_mono_ns: seq * 1000,
+                last_account_mono_ns: seq * 1000,
+                seal_mono_ns: bank.processed_mono_ns + 1,
+            };
+            let completion =
+                VerifiedCompletion::verify(&facts, &bank, &manifest, &key_counts, &delta, &limits)
+                    .expect("verify completion");
+            let mut baselines = Vec::with_capacity(BATCHES);
+            let mut first_key = 0u32;
+            for b in 0..BATCHES {
+                let count = KEYS / BATCHES + usize::from(b < KEYS % BATCHES);
+                let size = BASELINE_BYTES / BATCHES + usize::from(b < BASELINE_BYTES % BATCHES);
+                let req = format!("{{\"id\":{b},\"synthetic_keys\":{count}}}").into_bytes();
+                let mut resp = vec![b'a'; size - req.len()];
+                resp[0] = b'"';
+                let last = resp.len() - 1;
+                resp[last] = b'"';
+                let record = BaselineBatchRecord {
+                    batch_id: b as u64,
+                    context_slot: 100,
+                    resolved_bank_id: 100,
+                    first_key_index: first_key,
+                    key_count: count as u32,
+                    request_offset: 0,
+                    request_len: req.len() as u64,
+                    response_offset: 0,
+                    response_len: resp.len() as u64,
+                    request_sha256: raw_sha256(&req),
+                    response_sha256: raw_sha256(&resp),
+                };
+                baselines.push(OwnedBaselineBatch { record, raw_request: req, raw_response: resp });
+                first_key += count as u32;
+            }
+            PublicationInputs {
+                generation,
+                source,
+                coverage_epoch: 1,
+                activation_slot_exclusive: 97,
+                activation_seq: 1,
+                registration_request_id: 1,
+                coverage_flags: COVERAGE_FLAG_FULL_MANIFEST_PRE_DROP,
+                anchor_slot: 100,
+                anchor_bank_id: 100,
+                anchor_last_blockhash: [100; 32],
+                limits,
+                bank,
+                completion,
+                manifest,
+                accounts,
+                key_counts,
+                baselines,
+                path_proof: if generation == 1 {
+                    Some(PathProof { nodes: Vec::new() })
+                } else {
+                    None
+                },
+                published_mono_ns: monotonic_now_ns().expect("mono clock"),
+                publish_ingress_high_seq: seq + 3,
+                revocation_epoch: 1,
+            }
+        };
+
+        let gen1_pub =
+            VerifiedPublication::verify(make_scale_inputs(1, [0; 32])).expect("verify gen 1");
+        let (gen1_bytes, gen1_page) = gen1_pub.into_parts();
+        let gen2_pub =
+            VerifiedPublication::verify(make_scale_inputs(2, gen1_page.identity().publication_id))
+                .expect("verify gen 2");
+        let (gen2_bytes, _) = gen2_pub.into_parts();
+        let file_len = gen2_bytes.len();
+        assert!(file_len > 38 * 1024 * 1024, "expected ~40 MiB file, got {file_len}");
+
+        let (_, warm_opt) = PublicationCodec::decode_for_snapshot(&gen1_bytes, None, usize::MAX)
+            .expect("cold decode gen 1");
+        let warm_cache = warm_opt.expect("warm cache");
+
+        // Verify exact output equivalence on gen 2 (warm cache).
+        let (s_parts, s_cand) =
+            PublicationCodec::decode_for_snapshot_serial(&gen2_bytes, Some(&warm_cache), 0)
+                .expect("serial warm decode");
+        let (p_parts, p_cand) =
+            PublicationCodec::decode_for_snapshot(&gen2_bytes, Some(&warm_cache), 0)
+                .expect("parallel warm decode");
+        assert!(s_cand.is_none() && p_cand.is_none());
+        assert_eq!(s_parts.identity, p_parts.identity);
+        assert_eq!(s_parts.publication, p_parts.publication);
+        assert_eq!(s_parts.file_len, p_parts.file_len);
+        assert_eq!(s_parts.accounts.len(), KEYS);
+        assert_eq!(s_parts.accounts, p_parts.accounts);
+        drop((s_parts, p_parts));
+
+        let warmup = if cfg!(debug_assertions) { 1usize } else { 5usize };
+        let runs = if cfg!(debug_assertions) { 2usize } else { 25usize };
+
+        let mut serial_ns = Vec::with_capacity(runs);
+        let mut parallel_ns = Vec::with_capacity(runs);
+
+        for i in 0..(warmup + runs) {
+            let t0 = Instant::now();
+            let res = PublicationCodec::decode_for_snapshot_serial(
+                black_box(&gen2_bytes),
+                Some(&warm_cache),
+                0,
+            )
+            .expect("serial decode");
+            let dt = t0.elapsed().as_nanos() as u64;
+            drop(black_box(res));
+            if i >= warmup {
+                serial_ns.push(dt);
+            }
+
+            let t1 = Instant::now();
+            let res =
+                PublicationCodec::decode_for_snapshot(black_box(&gen2_bytes), Some(&warm_cache), 0)
+                    .expect("parallel decode");
+            let dt = t1.elapsed().as_nanos() as u64;
+            drop(black_box(res));
+            if i >= warmup {
+                parallel_ns.push(dt);
+            }
+        }
+
+        let summarize = |mut v: Vec<u64>| -> (f64, f64, f64, f64) {
+            v.sort_unstable();
+            let n = v.len();
+            let p50 = if n % 2 == 1 {
+                v[n / 2] as f64
+            } else {
+                (v[n / 2 - 1] as f64 + v[n / 2] as f64) / 2.0
+            };
+            let p95 = v[(95 * n).div_ceil(100).saturating_sub(1).min(n - 1)] as f64;
+            (p50 / 1e6, p95 / 1e6, v[0] as f64 / 1e6, v[n - 1] as f64 / 1e6)
+        };
+
+        let (s_p50, s_p95, s_min, s_max) = summarize(serial_ns);
+        let (p_p50, p_p95, p_min, p_max) = summarize(parallel_ns);
+        let speedup_pct = (s_p50 - p_p50) / s_p50 * 100.0;
+        println!(
+            "RW3-A1 full-scale decode ({KEYS} keys, {BATCHES} batches, {file_len} bytes, runs={runs}):\n  serial   p50={s_p50:.3} ms  p95={s_p95:.3} ms  min={s_min:.3} ms  max={s_max:.3} ms\n  parallel p50={p_p50:.3} ms  p95={p_p95:.3} ms  min={p_min:.3} ms  max={p_max:.3} ms\n  delta    {:.3} ms ({speedup_pct:.2}%)",
+            s_p50 - p_p50
         );
     }
 }

@@ -5,6 +5,7 @@
 
 use std::collections::HashSet;
 
+use crate::publication::control::monotonic_now_ns;
 use crate::publication::error::PublicationError;
 use crate::publication::identity::{
     AccountRecord, BankRecord, BaselineBatchRecord, CompletionRecord, CoverageRecord, DomainHasher,
@@ -1366,13 +1367,69 @@ enum DecodeResult {
     Snapshot { parts: VerifiedSnapshotParts, candidate_baselines: Option<VerifiedReaderBaselines> },
 }
 
+/// Optional monotonic-nanosecond (`CLOCK_MONOTONIC`) phase timestamps populated by
+/// [`crate::publication::reader::PublicationClient::acquire_latest_with_timings`].
+///
+/// Every field is `None` when the phase was not reached (for example on early error) or if the
+/// diagnostic clock read failed. The default [`crate::publication::reader::PublicationClient::acquire_latest`]
+/// path does not populate this struct and takes no extra timestamps.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AcquirePhaseTimings {
+    /// Start of the winning acquire attempt (before control check and Pin IPC).
+    pub acquire_start_mono_ns: Option<u64>,
+    /// Immediately after Pin ACK is received from the producer.
+    pub pin_ack_mono_ns: Option<u64>,
+    /// Immediately after copying the pinned generation file into private scratch memory.
+    pub copy_done_mono_ns: Option<u64>,
+    /// Immediately after header and body SHA-256 verification completes.
+    pub header_body_digest_done_mono_ns: Option<u64>,
+    /// Start of fixed-record, manifest, and account decoding.
+    pub records_start_mono_ns: Option<u64>,
+    /// Immediately after accounts table, data SHA-256, Clock, and key-counts verification completes.
+    pub records_accounts_done_mono_ns: Option<u64>,
+    /// Immediately after baseline (warm cache or cold SHA-256) verification completes.
+    pub baselines_done_mono_ns: Option<u64>,
+    /// Immediately after canonical account-map and Clock account digests complete.
+    pub account_map_digest_done_mono_ns: Option<u64>,
+    /// Immediately after remaining decode checks, binding validation, `FrozenExecutionSnapshot`
+    /// construction, and post-copy control re-verification complete (before `ReleasePin`).
+    pub snapshot_built_mono_ns: Option<u64>,
+    /// Immediately after `ReleasePin` ACK completes.
+    pub release_pin_done_mono_ns: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BodyVerifyMode {
+    #[cfg(any(test, feature = "test-util"))]
+    Serial,
+    Parallel,
+}
+
 /// Stateless, zero-I/O codec for `lsb-shm-v2.0` binary records and full generation pages.
 pub struct PublicationCodec;
 
 impl PublicationCodec {
     /// Strictly decodes and validates a full `lsb-shm-v2.0` generation page.
+    ///
+    /// After serial header and physical-length preflight, verifies the full body SHA-256 on one
+    /// scoped helper thread in parallel with record decoding, joining before returning and
+    /// preserving the exact header -> body -> record error precedence.
     pub fn decode(bytes: &[u8]) -> Result<ValidatedPage, PublicationError> {
-        match Self::decode_inner(bytes, DecodeTarget::<NoopDecodeBudget>::FullPage)? {
+        Self::decode_with_mode(bytes, BodyVerifyMode::Parallel)
+    }
+
+    /// Serial reference implementation of [`Self::decode`] kept for equivalence testing and
+    /// timing comparison.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn decode_serial(bytes: &[u8]) -> Result<ValidatedPage, PublicationError> {
+        Self::decode_with_mode(bytes, BodyVerifyMode::Serial)
+    }
+
+    fn decode_with_mode(
+        bytes: &[u8],
+        mode: BodyVerifyMode,
+    ) -> Result<ValidatedPage, PublicationError> {
+        match Self::decode_inner(bytes, DecodeTarget::<NoopDecodeBudget>::FullPage, None, mode)? {
             DecodeResult::FullPage(page) => Ok(page),
             DecodeResult::Snapshot { .. } => {
                 Err(PublicationError::InvalidHeaderField { field: "decode_mode" })
@@ -1383,11 +1440,36 @@ impl PublicationCodec {
     /// Strictly validates a generation page for [`crate::publication::reader::PublicationClient`]
     /// without materializing unused baseline `Vec`s on warm cache hits, reserving copied-account
     /// and candidate-baseline allocations atomically against `budget` before allocating (C6/C7/P1-08).
+    ///
+    /// Runs the full body SHA-256 on one scoped helper thread in parallel with record decoding.
+    /// When `timings` is `Some`, records diagnostic monotonic-ns phase timestamps; when `None`,
+    /// takes no extra timestamps.
     pub(crate) fn decode_for_snapshot_with_budget<B: ReaderDecodeBudget>(
         bytes: &[u8],
         budget: &mut B,
+        timings: Option<&mut AcquirePhaseTimings>,
     ) -> Result<(VerifiedSnapshotParts, Option<VerifiedReaderBaselines>), PublicationError> {
-        match Self::decode_inner(bytes, DecodeTarget::Snapshot { budget })? {
+        Self::decode_for_snapshot_with_budget_mode(bytes, budget, timings, BodyVerifyMode::Parallel)
+    }
+
+    /// Serial reference implementation of [`Self::decode_for_snapshot_with_budget`] kept for
+    /// equivalence testing and timing comparison.
+    #[cfg(test)]
+    pub(crate) fn decode_for_snapshot_with_budget_serial<B: ReaderDecodeBudget>(
+        bytes: &[u8],
+        budget: &mut B,
+        timings: Option<&mut AcquirePhaseTimings>,
+    ) -> Result<(VerifiedSnapshotParts, Option<VerifiedReaderBaselines>), PublicationError> {
+        Self::decode_for_snapshot_with_budget_mode(bytes, budget, timings, BodyVerifyMode::Serial)
+    }
+
+    fn decode_for_snapshot_with_budget_mode<B: ReaderDecodeBudget>(
+        bytes: &[u8],
+        budget: &mut B,
+        timings: Option<&mut AcquirePhaseTimings>,
+        mode: BodyVerifyMode,
+    ) -> Result<(VerifiedSnapshotParts, Option<VerifiedReaderBaselines>), PublicationError> {
+        match Self::decode_inner(bytes, DecodeTarget::Snapshot { budget }, timings, mode)? {
             DecodeResult::Snapshot { parts, candidate_baselines } => {
                 Ok((parts, candidate_baselines))
             }
@@ -1406,12 +1488,26 @@ impl PublicationCodec {
     ) -> Result<(VerifiedSnapshotParts, Option<VerifiedReaderBaselines>), PublicationError> {
         let mut budget =
             TestFixedDecodeBudget { cached: cached_baselines, max_cache_bytes, reserved_cache: 0 };
-        Self::decode_for_snapshot_with_budget(bytes, &mut budget)
+        Self::decode_for_snapshot_with_budget(bytes, &mut budget, None)
+    }
+
+    /// Test-only serial reference wrapper around [`Self::decode_for_snapshot_with_budget_serial`].
+    #[cfg(test)]
+    pub(crate) fn decode_for_snapshot_serial(
+        bytes: &[u8],
+        cached_baselines: Option<&VerifiedReaderBaselines>,
+        max_cache_bytes: usize,
+    ) -> Result<(VerifiedSnapshotParts, Option<VerifiedReaderBaselines>), PublicationError> {
+        let mut budget =
+            TestFixedDecodeBudget { cached: cached_baselines, max_cache_bytes, reserved_cache: 0 };
+        Self::decode_for_snapshot_with_budget_serial(bytes, &mut budget, None)
     }
 
     fn decode_inner<B: ReaderDecodeBudget>(
         bytes: &[u8],
-        mut target: DecodeTarget<'_, B>,
+        target: DecodeTarget<'_, B>,
+        mut timings: Option<&mut AcquirePhaseTimings>,
+        mode: BodyVerifyMode,
     ) -> Result<DecodeResult, PublicationError> {
         if bytes.len() < GEN_HEADER_LEN {
             return Err(PublicationError::TruncatedInput {
@@ -1423,16 +1519,91 @@ impl PublicationCodec {
         let header = decode_header(&bytes[..GEN_HEADER_LEN])?;
         validate_header_layout(&header, bytes.len())?;
 
-        // Verify header digest first, then body digest (NEVER skipped on cache hit).
+        // Verify header digest serially BEFORE spawning any helper or decoding body records.
         let expected_header_sha = compute_header_sha256(&bytes[..GEN_HEADER_LEN]);
         if header.header_sha256 != expected_header_sha {
             return Err(PublicationError::DigestMismatch { section: "header" });
         }
-        let expected_body_sha = raw_sha256(&bytes[GEN_HEADER_LEN..]);
-        if header.body_sha256 != expected_body_sha {
-            return Err(PublicationError::DigestMismatch { section: "body" });
-        }
 
+        match mode {
+            #[cfg(any(test, feature = "test-util"))]
+            BodyVerifyMode::Serial => {
+                let expected_body_sha = raw_sha256(&bytes[GEN_HEADER_LEN..]);
+                if header.body_sha256 != expected_body_sha {
+                    return Err(PublicationError::DigestMismatch { section: "body" });
+                }
+                if let Some(t) = timings.as_deref_mut() {
+                    let now = monotonic_now_ns().ok();
+                    t.header_body_digest_done_mono_ns = now;
+                    t.records_start_mono_ns = now;
+                }
+                Self::decode_records_after_header(bytes, header, target, timings)
+            }
+            BodyVerifyMode::Parallel => {
+                let record_body_timing = timings.is_some();
+                let body_slice = &bytes[GEN_HEADER_LEN..];
+                let expected_body_sha = header.body_sha256;
+                let (body_res, body_done_ns, records_res) =
+                    std::thread::scope(|scope| -> Result<_, PublicationError> {
+                        let handle = std::thread::Builder::new()
+                            .name("lsb-body-sha".to_string())
+                            .spawn_scoped(scope, move || {
+                                let actual = raw_sha256(body_slice);
+                                let done_ns =
+                                    if record_body_timing { monotonic_now_ns().ok() } else { None };
+                                let res = if actual == expected_body_sha {
+                                    Ok(())
+                                } else {
+                                    Err(PublicationError::DigestMismatch { section: "body" })
+                                };
+                                (res, done_ns)
+                            })
+                            .map_err(PublicationError::Io)?;
+
+                        if let Some(t) = timings.as_deref_mut() {
+                            t.records_start_mono_ns = monotonic_now_ns().ok();
+                        }
+                        let records_res = Self::decode_records_after_header(
+                            bytes,
+                            header,
+                            target,
+                            timings.as_deref_mut(),
+                        );
+
+                        let (body_res, body_done_ns) = match handle.join() {
+                            Ok(v) => v,
+                            Err(_) => {
+                                // Drop decoded buffers strictly before returning Err so caller
+                                // budget tickets refund only after heap memory is freed (P1-08).
+                                drop(records_res);
+                                return Err(PublicationError::SourceUnhealthy {
+                                    reason: "body digest helper thread panicked",
+                                });
+                            }
+                        };
+                        Ok((body_res, body_done_ns, records_res))
+                    })?;
+
+                if let Some(t) = timings {
+                    t.header_body_digest_done_mono_ns = body_done_ns;
+                }
+                if let Err(body_err) = body_res {
+                    // Body digest failure takes precedence over any record error, and decoded
+                    // buffers are dropped before returning Err (P1-08).
+                    drop(records_res);
+                    return Err(body_err);
+                }
+                records_res
+            }
+        }
+    }
+
+    fn decode_records_after_header<B: ReaderDecodeBudget>(
+        bytes: &[u8],
+        header: GenerationHeader,
+        mut target: DecodeTarget<'_, B>,
+        mut timings: Option<&mut AcquirePhaseTimings>,
+    ) -> Result<DecodeResult, PublicationError> {
         // Fixed records.
         let pub_slice =
             slice_range(bytes, PUBLICATION_OFFSET, PUBLICATION_RECORD_LEN as u64, "publication")?;
@@ -1671,6 +1842,9 @@ impl PublicationCodec {
         let calc_kc_digest = compute_key_counts_digest(&key_counts)?;
         if completion.key_counts_digest != calc_kc_digest {
             return Err(PublicationError::DigestMismatch { section: "key_counts" });
+        }
+        if let Some(t) = timings.as_deref_mut() {
+            t.records_accounts_done_mono_ns = monotonic_now_ns().ok();
         }
 
         // Decode Baseline128 table and verify canonical blob slices + baseline_digest.
@@ -2007,9 +2181,16 @@ impl PublicationCodec {
             }
         }
 
+        if let Some(t) = timings.as_deref_mut() {
+            t.baselines_done_mono_ns = monotonic_now_ns().ok();
+        }
+
         // Compute account_map_digest and clock_account_digest.
         let calc_account_map_digest = compute_account_map_digest(&accounts)?;
         let calc_clock_digest = compute_canonical_account_digest(clock_acc)?;
+        if let Some(t) = timings {
+            t.account_map_digest_done_mono_ns = monotonic_now_ns().ok();
+        }
 
         // Decode and verify PathProof for BootstrapRoot or zero fields for Descendant.
         let path_proof = match completion.kind {

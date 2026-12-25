@@ -72,8 +72,8 @@ pub use layout::{
 #[cfg(any(test, feature = "test-util"))]
 pub use reader::AcquireHooks;
 pub use reader::{
-    FrozenAccount, FrozenAccountRef, FrozenExecutionSnapshot, LsManifest, PublicationClient,
-    PublicationClientConfig, SourceHealthHandle,
+    AcquirePhaseTimings, FrozenAccount, FrozenAccountRef, FrozenExecutionSnapshot, LsManifest,
+    PublicationClient, PublicationClientConfig, SourceHealthHandle,
 };
 pub use writer::PreparedGeneration;
 #[cfg(any(test, feature = "producer"))]
