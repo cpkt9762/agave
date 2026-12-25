@@ -122,6 +122,34 @@ pub const HARD_LIMIT_BASELINE_RAW_BYTES: u64 = 201_326_592;
 pub const HARD_LIMIT_READERS: u64 = 4;
 pub const HARD_LIMIT_PINS_PER_READER: u64 = 2;
 
+/// Fixed slack added to the derived publisher scratch budget (16 MiB, spec §2.1.6).
+///
+/// Covers baseline batch tables, path proof metadata, and page alignment overhead beyond the
+/// `3 * publication_file_bytes + manifest_keys * (64 + 256 + 64) + 2048` live-copy bound.
+pub const PUBLISHER_SCRATCH_FIXED_SLACK: u64 = 16 * 1024 * 1024;
+
+/// Derives the per-epoch publisher scratch budget from the negotiated
+/// `publication_file_bytes` and `manifest_keys` limits (spec §2.1.6).
+///
+/// Why `3 * publication_file_bytes`: during `BootstrapRoot` assembly and verification
+/// (`baseline.rs:724-795`), the live set simultaneously holds two copies of
+/// `(accounts + baselines + path_proof)` (the input buffers plus the re-decoded
+/// `ValidatedPage` verification copy) alongside the aligned encoded file bytes, and each
+/// copy is bounded by `publication_file_bytes`. The remaining terms cover fixed
+/// manifest/account/key-count tables (`manifest_keys * (64 + 256 + 64) + 2048`) and
+/// [`PUBLISHER_SCRATCH_FIXED_SLACK`] (16 MiB) for batch tables, path proof, and alignment.
+#[must_use]
+pub const fn derived_publisher_scratch_bytes(
+    publication_file_bytes: u64,
+    manifest_keys: u64,
+) -> u64 {
+    publication_file_bytes
+        .saturating_mul(3)
+        .saturating_add(manifest_keys.saturating_mul(64 + 256 + 64))
+        .saturating_add(2_048)
+        .saturating_add(PUBLISHER_SCRATCH_FIXED_SLACK)
+}
+
 /// Default reader local snapshot retention caps from spec §2.3.3.
 pub const DEFAULT_READER_MAX_SNAPSHOTS: usize = 2;
 pub const DEFAULT_READER_MAX_SNAPSHOT_BYTES: usize = 256 * 1024 * 1024;
@@ -535,4 +563,56 @@ pub fn usize_to_u64(value: usize, context: &'static str) -> Result<u64, Publicat
 /// Checked `usize` to `u32` conversion.
 pub fn usize_to_u32(value: usize, context: &'static str) -> Result<u32, PublicationError> {
     u32::try_from(value).map_err(|_| PublicationError::ArithmeticOverflow { context })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rstest::rstest;
+
+    #[rstest]
+    fn derived_publisher_scratch_hard_limits_exact_value() {
+        // 3 * 134,217,728 + 4,096 * (64 + 256 + 64) + 2,048 + 16,777,216 = 421,005,312 B (~401.50 MiB).
+        const EXPECTED_HARD_LIMIT_SCRATCH_BYTES: u64 = 421_005_312;
+        let hard = Limits::hard_limits();
+        assert_eq!(
+            derived_publisher_scratch_bytes(
+                HARD_LIMIT_PUBLICATION_FILE_BYTES,
+                HARD_LIMIT_MANIFEST_KEYS,
+            ),
+            EXPECTED_HARD_LIMIT_SCRATCH_BYTES
+        );
+        assert_eq!(
+            derived_publisher_scratch_bytes(hard.publication_file_bytes, hard.manifest_keys),
+            EXPECTED_HARD_LIMIT_SCRATCH_BYTES
+        );
+    }
+
+    #[rstest]
+    #[case::hard_limits(HARD_LIMIT_PUBLICATION_FILE_BYTES, HARD_LIMIT_MANIFEST_KEYS)]
+    #[case::half_file_limit(64 * 1024 * 1024, 2_048)]
+    #[case::small_negotiated(4 * 1024 * 1024, 8)]
+    #[case::minimal_valid(4_096, 1)]
+    fn derived_publisher_scratch_matches_limits_formula(
+        #[case] publication_file_bytes: u64,
+        #[case] manifest_keys: u64,
+    ) {
+        let mut limits = Limits::hard_limits();
+        limits.publication_file_bytes = publication_file_bytes;
+        limits.manifest_keys = manifest_keys;
+        let expected = 3u64 * limits.publication_file_bytes
+            + limits.manifest_keys * (64 + 256 + 64)
+            + 2_048
+            + PUBLISHER_SCRATCH_FIXED_SLACK;
+        assert_eq!(
+            derived_publisher_scratch_bytes(limits.publication_file_bytes, limits.manifest_keys),
+            expected
+        );
+    }
+
+    #[rstest]
+    fn derived_publisher_scratch_saturates_without_overflow() {
+        assert_eq!(derived_publisher_scratch_bytes(u64::MAX, u64::MAX), u64::MAX);
+        assert_eq!(derived_publisher_scratch_bytes(u64::MAX / 2, 0), u64::MAX);
+    }
 }
