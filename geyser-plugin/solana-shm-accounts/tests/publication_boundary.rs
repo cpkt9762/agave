@@ -17,8 +17,8 @@ use rstest::rstest;
 use solana_shm_accounts::layout::{SHM_FORMAT_VERSION, SHM_MAGIC, ShmConfig};
 #[cfg(feature = "test-util")]
 use solana_shm_accounts::publication::codec::{
-    CompletionFacts, PublicationInputs, VerifiedCompletion, VerifiedPublication,
-    compute_delta_digest,
+    CompletionFacts, PublicationInputs, VerifiedCompletion, VerifiedParentBinding,
+    VerifiedPublication, compute_delta_digest,
 };
 use solana_shm_accounts::publication::codec::{
     PublicationCodec, compute_account_events_digest, compute_canonical_account_digest,
@@ -521,6 +521,7 @@ fn build_g8_bootstrap_inputs() -> PublicationInputs {
                 },
             ],
         }),
+        parent: None,
         published_mono_ns: 1_004_002,
         publish_ingress_high_seq: 1004,
         revocation_epoch: 1,
@@ -528,7 +529,8 @@ fn build_g8_bootstrap_inputs() -> PublicationInputs {
 }
 
 #[cfg(feature = "test-util")]
-fn build_g8_descendant_inputs(parent_pub_id: [u8; 32]) -> PublicationInputs {
+fn build_g8_descendant_inputs(parent: VerifiedParentBinding) -> PublicationInputs {
+    let parent_pub_id = parent.publication_id();
     let mut ev = build_g8_bootstrap_inputs();
     let clock_101 = make_g8_clock_account(101);
     let bank_101 = make_g8_bank(101);
@@ -593,6 +595,7 @@ fn build_g8_descendant_inputs(parent_pub_id: [u8; 32]) -> PublicationInputs {
     )
     .expect("verify G8 descendant completion");
     ev.path_proof = None;
+    ev.parent = Some(parent);
     ev.published_mono_ns = 1_014_002;
     ev.publish_ingress_high_seq = 1014;
     ev
@@ -991,7 +994,8 @@ fn golden_v2_bootstrap_descendant_interop() {
         assert_eq!(boot_prep.as_bytes(), bootstrap_fixture.as_slice());
         assert_eq!(boot_prep.validated(), &decoded_boot);
 
-        let desc_inputs = build_g8_descendant_inputs(boot_prep.identity().publication_id);
+        let desc_inputs =
+            build_g8_descendant_inputs(boot_prep.parent_binding().expect("boot parent binding"));
         let desc_prep = prepare_inputs(desc_inputs);
         assert_eq!(desc_prep.as_bytes(), descendant_fixture.as_slice());
         assert_eq!(desc_prep.validated(), &decoded_desc);
@@ -1414,8 +1418,9 @@ fn build_descendant_step(
     base_bootstrap: &PublicationInputs,
     generation: u64,
     slot: u64,
-    parent_pub_id: [u8; 32],
+    parent: VerifiedParentBinding,
 ) -> PublicationInputs {
+    let parent_pub_id = parent.publication_id();
     let mut ev = base_bootstrap.clone();
     let clock_acc = make_g8_clock_account(slot);
     let bank = make_g8_bank(slot);
@@ -1481,6 +1486,7 @@ fn build_descendant_step(
     )
     .expect("verify descendant completion");
     ev.path_proof = None;
+    ev.parent = Some(parent);
     ev.published_mono_ns = (slot * 10 + 4) * 1000 + 2;
     ev.publish_ingress_high_seq = slot * 10 + 4;
     ev
@@ -1622,6 +1628,7 @@ fn release_acquire_never_returns_mixed_pages() {
 
     sync_watermarks_for_inputs(&writer, &boot_ev);
     let prep1 = prepare_inputs(boot_ev);
+    let parent1 = prep1.parent_binding().expect("gen 1 parent binding");
     let id1 = writer.publish(prep1).expect("publish gen 1");
 
     let exe = env::current_exe().expect("current test executable");
@@ -1644,7 +1651,7 @@ fn release_acquire_never_returns_mixed_pages() {
     // Step 2: child pinned gen 1. Publish gen 2 while gen 1 is pinned.
     wait_for_file(&sync_dir.join("step2_pinned"), Duration::from_secs(10));
     assert_eq!(writer.pin_count_for(1).expect("pin count"), 1);
-    let desc_ev = build_g8_descendant_inputs(id1.publication_id);
+    let desc_ev = build_g8_descendant_inputs(parent1);
     let prep2 = prepare_inputs(desc_ev.clone());
     let _id2 = writer.publish(prep2).expect("publish gen 2 while gen 1 pinned");
     assert_eq!(writer.control_snapshot().latest_generation, 2);
@@ -1695,6 +1702,7 @@ fn pin_before_copy_prevents_generation_reuse() {
     sync_watermarks_for_inputs(&writer, &boot_ev);
 
     let prep1 = prepare_inputs(boot_ev.clone());
+    let parent1 = prep1.parent_binding().expect("gen 1 parent binding");
     let id1 = writer.publish(prep1).expect("publish gen 1");
     let gen1_path = writer.generation_path(1);
     let gen1_sha_before = raw_sha256(&fs::read(&gen1_path).expect("read gen 1 file"));
@@ -1728,10 +1736,14 @@ fn pin_before_copy_prevents_generation_reuse() {
     assert_eq!(pinned_rx.recv().expect("wait for gen 1 pin"), 1);
 
     // Advance head to gen 2 and gen 3 while gen 1 is pinned.
-    let ev2 = build_descendant_step(&boot_ev, 2, 101, id1.publication_id);
-    let id2 = writer.publish(prepare_inputs(ev2)).expect("publish 2");
-    let ev3 = build_descendant_step(&boot_ev, 3, 102, id2.publication_id);
-    let id3 = writer.publish(prepare_inputs(ev3)).expect("publish 3");
+    let ev2 = build_descendant_step(&boot_ev, 2, 101, parent1);
+    let prep2 = prepare_inputs(ev2);
+    let parent2 = prep2.parent_binding().expect("gen 2 parent binding");
+    let _id2 = writer.publish(prep2).expect("publish 2");
+    let ev3 = build_descendant_step(&boot_ev, 3, 102, parent2);
+    let prep3 = prepare_inputs(ev3);
+    let parent3 = prep3.parent_binding().expect("gen 3 parent binding");
+    let _id3 = writer.publish(prep3).expect("publish 3");
     assert_eq!(writer.control_snapshot().latest_generation, 3);
 
     // Gen 1 file must still exist untouched and byte-identical.
@@ -1748,7 +1760,7 @@ fn pin_before_copy_prevents_generation_reuse() {
     drop(snap1);
 
     // After pin is released, publishing gen 4 reclaims unpinned old generations without reusing gen 1 path.
-    let ev4 = build_descendant_step(&boot_ev, 4, 103, id3.publication_id);
+    let ev4 = build_descendant_step(&boot_ev, 4, 103, parent3);
     let id4 = writer.publish(prepare_inputs(ev4)).expect("publish 4 after pin release");
     assert_eq!(id4.generation, 4);
     assert!(writer.generation_path(4).exists());
@@ -1926,9 +1938,13 @@ fn full_retention_fails_closed_without_overwrite(#[case] case_id: usize) {
     .expect("create writer");
     sync_watermarks_for_inputs(&writer, &boot_ev);
 
-    let id1 = writer.publish(prepare_inputs(boot_ev.clone())).expect("publish 1");
-    let ev2 = build_descendant_step(&boot_ev, 2, 101, id1.publication_id);
-    let id2 = writer.publish(prepare_inputs(ev2)).expect("publish 2");
+    let prep1 = prepare_inputs(boot_ev.clone());
+    let parent1 = prep1.parent_binding().expect("gen 1 parent binding");
+    let id1 = writer.publish(prep1).expect("publish 1");
+    let ev2 = build_descendant_step(&boot_ev, 2, 101, parent1);
+    let prep2 = prepare_inputs(ev2);
+    let parent2 = prep2.parent_binding().expect("gen 2 parent binding");
+    let id2 = writer.publish(prep2).expect("publish 2");
 
     let gen1_path = writer.generation_path(1);
     let gen2_path = writer.generation_path(2);
@@ -1943,7 +1959,7 @@ fn full_retention_fails_closed_without_overwrite(#[case] case_id: usize) {
     match case_id {
         0 => {
             // Gen 1 is pinned and Gen 2 is latest, so neither can be reclaimed; retained_publications=2 is full.
-            let ev3 = build_descendant_step(&boot_ev, 3, 102, id2.publication_id);
+            let ev3 = build_descendant_step(&boot_ev, 3, 102, parent2);
             let prep3 = prepare_inputs(ev3);
             let err = writer
                 .publish(prep3)

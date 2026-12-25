@@ -350,6 +350,43 @@ impl SourceHealthHandle {
     }
 }
 
+/// Test-only drop hook placed before `accounts` and `_retention_guard` on
+/// [`FrozenExecutionSnapshot`] so concurrency tests can observe the exact window after
+/// `Arc::strong_count` reaches zero and before payload destruction completes (N1-07).
+#[cfg(any(test, feature = "test-util"))]
+struct TestDropHook(Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+#[cfg(any(test, feature = "test-util"))]
+impl TestDropHook {
+    const fn empty() -> Self {
+        Self(Mutex::new(None))
+    }
+
+    fn set(&self, hook: Box<dyn FnOnce() + Send>) {
+        if let Ok(mut guard) = self.0.lock() {
+            *guard = Some(hook);
+        }
+    }
+}
+
+#[cfg(any(test, feature = "test-util"))]
+impl std::fmt::Debug for TestDropHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TestDropHook(..)")
+    }
+}
+
+#[cfg(any(test, feature = "test-util"))]
+impl Drop for TestDropHook {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.0.lock()
+            && let Some(cb) = guard.take()
+        {
+            cb();
+        }
+    }
+}
+
 /// Immutable, process-local owned snapshot produced by [`PublicationClient::acquire_latest`] (§2.3.3).
 ///
 /// Holds no mmap references and exposes no mutable account accessors.
@@ -362,10 +399,16 @@ pub struct FrozenExecutionSnapshot {
     bank: BankRecord,
     completion: CompletionRecord,
     clock: FrozenClock,
+    #[cfg(any(test, feature = "test-util"))]
+    drop_hook_for_test: TestDropHook,
     accounts: Vec<StoredFrozenAccountEntry>,
     copied_at_mono_ns: u64,
     file_len: u64,
     health: Option<Arc<SourceHealthHandle>>,
+    // MUST BE THE LAST FIELD (Rust drops struct fields in declaration order: top to bottom).
+    // `accounts` and all other snapshot payload fields drop completely BEFORE `_retention_guard`
+    // decrements `live_count` and `live_bytes` in `RetainedViewsState` (N1-07 / mem-drop-order).
+    _retention_guard: Option<SnapshotRetentionGuard>,
 }
 
 impl FrozenExecutionSnapshot {
@@ -484,10 +527,13 @@ impl FrozenExecutionSnapshot {
             bank,
             completion,
             clock,
+            #[cfg(any(test, feature = "test-util"))]
+            drop_hook_for_test: TestDropHook::empty(),
             accounts,
             copied_at_mono_ns,
             file_len,
             health,
+            _retention_guard: None,
         }
     }
 
@@ -582,6 +628,13 @@ impl FrozenExecutionSnapshot {
     #[must_use]
     pub const fn file_len(&self) -> u64 {
         self.file_len
+    }
+
+    /// Installs a deterministic test hook invoked during [`FrozenExecutionSnapshot`] destruction
+    /// after `Arc::strong_count` reaches zero and before payload deallocation completes (N1-07).
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn set_drop_hook_for_test(&self, hook: impl FnOnce() + Send + 'static) {
+        self.drop_hook_for_test.set(Box::new(hook));
     }
 }
 
@@ -820,11 +873,40 @@ struct ReservedCandidateBaselines {
     ticket: ReservedBytesTicket,
 }
 
+/// Non-cyclic RAII guard stored as the LAST field of [`FrozenExecutionSnapshot`] so that
+/// `live_count` and `live_bytes` in [`RetainedViewsState`] are decremented strictly AFTER
+/// `accounts` and all other snapshot payload fields finish dropping (N1-07 / mem-drop-order).
+///
+/// Holds a [`Weak`] reference so dropping [`PublicationClient`] without `disconnect()` still
+/// frees [`RetainedViewsState`] immediately with no strong `Arc` cycle.
+#[derive(Debug)]
+struct SnapshotRetentionGuard {
+    state: Weak<Mutex<RetainedViewsState>>,
+    bytes: usize,
+}
+
+impl SnapshotRetentionGuard {
+    fn new(state: &Arc<Mutex<RetainedViewsState>>, bytes: usize) -> Self {
+        Self { state: Arc::downgrade(state), bytes }
+    }
+}
+
+impl Drop for SnapshotRetentionGuard {
+    fn drop(&mut self) {
+        if let Some(state) = self.state.upgrade()
+            && let Ok(mut guard) = state.lock()
+        {
+            guard.live_count = guard.live_count.saturating_sub(1);
+            guard.live_bytes = guard.live_bytes.saturating_sub(self.bytes);
+        }
+    }
+}
+
 /// Owned decoded snapshot paired with its copied-accounts reservation ticket until commit.
 ///
 /// Drop order invariant: `snapshot` drops FIRST, then `accounts_ticket` refunds `reserved_bytes`.
 struct PendingSnapshot {
-    snapshot: Arc<FrozenExecutionSnapshot>,
+    snapshot: FrozenExecutionSnapshot,
     accounts_ticket: ReservedBytesTicket,
 }
 
@@ -839,11 +921,13 @@ struct ParkedScratch {
 }
 
 /// Atomically tracks active retained snapshots, in-flight acquire reservations (scratch, copied
-/// accounts, candidate baseline cache), idle copy scratch capacity, and the verified baseline
-/// cache under the single `max_retained_snapshot_bytes` quota (P2-03 / C6 / C7 / P1-08).
+/// accounts, transient PathProof decode, candidate baseline cache), idle copy scratch capacity,
+/// and the verified baseline cache under the single `max_retained_snapshot_bytes` quota
+/// (P2-03 / C6 / C7 / P1-08 / N1-07).
 #[derive(Debug, Default)]
 struct RetainedViewsState {
-    views: Vec<(Weak<FrozenExecutionSnapshot>, usize)>,
+    live_count: usize,
+    live_bytes: usize,
     reserved_count: usize,
     reserved_bytes: usize,
     idle_scratch: Option<ParkedScratch>,
@@ -855,12 +939,8 @@ struct RetainedViewsState {
 }
 
 impl RetainedViewsState {
-    fn prune(&mut self) {
-        self.views.retain(|(weak, _)| weak.strong_count() > 0);
-    }
-
-    fn live_bytes(&self) -> usize {
-        self.views.iter().fold(0usize, |acc, &(_, b)| acc.saturating_add(b))
+    const fn live_bytes(&self) -> usize {
+        self.live_bytes
     }
 
     fn total_accounted_bytes(&self) -> usize {
@@ -904,7 +984,6 @@ fn reserve_additional_bytes_with_eviction(
         let mut guard = state.lock().map_err(|_| PublicationError::SourceUnhealthy {
             reason: "retained views mutex poisoned",
         })?;
-        guard.prune();
         let next_total = guard.total_accounted_bytes().checked_add(extra_bytes).ok_or(
             PublicationError::ArithmeticOverflow { context: "reader_retained_snapshot_bytes" },
         )?;
@@ -946,12 +1025,13 @@ fn reserve_additional_bytes_with_eviction(
 }
 
 /// Per-acquire atomic reservation controller passed into
-/// [`PublicationCodec::decode_for_snapshot_with_budget`] (P1-08).
+/// [`PublicationCodec::decode_for_snapshot_with_budget`] (P1-08 / N1-07).
 struct AcquireDecodeBudget<'a> {
     state: &'a Arc<Mutex<RetainedViewsState>>,
     max_bytes: usize,
     accounts_ticket: Option<ReservedBytesTicket>,
     candidate_cache_ticket: Option<ReservedBytesTicket>,
+    path_proof_ticket: Option<ReservedBytesTicket>,
     used_warm_cache: bool,
 }
 
@@ -962,6 +1042,7 @@ impl<'a> AcquireDecodeBudget<'a> {
             max_bytes,
             accounts_ticket: None,
             candidate_cache_ticket: None,
+            path_proof_ticket: None,
             used_warm_cache: false,
         }
     }
@@ -1012,10 +1093,7 @@ impl ReaderDecodeBudget for AcquireDecodeBudget<'_> {
         f: impl FnOnce(Option<&VerifiedReaderBaselines>) -> R,
     ) -> R {
         let cached = match self.state.lock() {
-            Ok(mut guard) => {
-                guard.prune();
-                guard.baseline_cache.as_ref().map(Arc::clone)
-            }
+            Ok(guard) => guard.baseline_cache.as_ref().map(Arc::clone),
             Err(_) => None,
         };
         self.used_warm_cache = cached.is_some();
@@ -1028,7 +1106,6 @@ impl ReaderDecodeBudget for AcquireDecodeBudget<'_> {
         let mut guard = self.state.lock().map_err(|_| PublicationError::SourceUnhealthy {
             reason: "retained views mutex poisoned",
         })?;
-        guard.prune();
         if guard.baseline_cache.is_some() {
             return Ok(false);
         }
@@ -1053,7 +1130,6 @@ impl ReaderDecodeBudget for AcquireDecodeBudget<'_> {
         let mut guard = self.state.lock().map_err(|_| PublicationError::SourceUnhealthy {
             reason: "retained views mutex poisoned",
         })?;
-        guard.prune();
         let next_total = guard.total_accounted_bytes().checked_add(extra).ok_or(
             PublicationError::ArithmeticOverflow { context: "reader_retained_snapshot_bytes" },
         )?;
@@ -1070,6 +1146,23 @@ impl ReaderDecodeBudget for AcquireDecodeBudget<'_> {
 
     fn refund_candidate_cache_after_drop(&mut self) {
         let _ = self.candidate_cache_ticket.take();
+    }
+
+    fn reserve_path_proof_bytes(&mut self, extra_bytes: usize) -> Result<(), PublicationError> {
+        if extra_bytes == 0 {
+            return Ok(());
+        }
+        reserve_additional_bytes_with_eviction(self.state, extra_bytes, self.max_bytes)?;
+        if let Some(ref mut ticket) = self.path_proof_ticket {
+            ticket.bytes = ticket.bytes.saturating_add(extra_bytes);
+        } else {
+            self.path_proof_ticket = Some(ReservedBytesTicket::new(self.state, extra_bytes));
+        }
+        Ok(())
+    }
+
+    fn refund_path_proof_after_drop(&mut self) {
+        let _ = self.path_proof_ticket.take();
     }
 }
 
@@ -1091,8 +1184,7 @@ impl<'a> RetentionReservation<'a> {
         let mut guard = state.lock().map_err(|_| PublicationError::SourceUnhealthy {
             reason: "retained views mutex poisoned",
         })?;
-        guard.prune();
-        let active_count = guard.views.len().saturating_add(guard.reserved_count);
+        let active_count = guard.live_count.saturating_add(guard.reserved_count);
         if active_count >= max_snapshots {
             return Err(PublicationError::ResourceLimit {
                 resource: "reader_retained_snapshots",
@@ -1126,7 +1218,6 @@ impl<'a> RetentionReservation<'a> {
             let mut guard = self.state.lock().map_err(|_| PublicationError::SourceUnhealthy {
                 reason: "retained views mutex poisoned",
             })?;
-            guard.prune();
 
             // Fast path: atomically transfer parked idle scratch buffer if its capacity covers
             // `needed_bytes` (zero gap between idle_scratch_bytes and reserved_bytes).
@@ -1224,7 +1315,6 @@ impl<'a> RetentionReservation<'a> {
             let mut guard = self.state.lock().map_err(|_| PublicationError::SourceUnhealthy {
                 reason: "retained views mutex poisoned",
             })?;
-            guard.prune();
             let base_other = guard
                 .total_accounted_bytes()
                 .saturating_sub(scratch_reserved)
@@ -1252,7 +1342,10 @@ impl<'a> RetentionReservation<'a> {
                     .reserved_bytes
                     .saturating_sub(disarmed_scratch)
                     .saturating_sub(disarmed_accounts);
-                guard.views.push((Arc::downgrade(&pending.snapshot), snapshot_charge));
+                guard.live_count = guard.live_count.saturating_add(1);
+                guard.live_bytes = guard.live_bytes.saturating_add(snapshot_charge);
+                pending.snapshot._retention_guard =
+                    Some(SnapshotRetentionGuard::new(self.state, snapshot_charge));
                 if self.count_reserved {
                     guard.reserved_count = guard.reserved_count.saturating_sub(1);
                     self.count_reserved = false;
@@ -1279,7 +1372,7 @@ impl<'a> RetentionReservation<'a> {
                 guard.record_peak();
                 drop(guard);
                 drop(to_drop_cache);
-                return Ok(pending.snapshot);
+                return Ok(Arc::new(pending.snapshot));
             }
         }
 
@@ -1293,14 +1386,16 @@ impl<'a> RetentionReservation<'a> {
             let mut guard = self.state.lock().map_err(|_| PublicationError::SourceUnhealthy {
                 reason: "retained views mutex poisoned",
             })?;
-            guard.prune();
             let disarmed_scratch = scratch_ticket.disarm();
             let disarmed_accounts = pending.accounts_ticket.disarm();
             guard.reserved_bytes = guard
                 .reserved_bytes
                 .saturating_sub(disarmed_scratch)
                 .saturating_sub(disarmed_accounts);
-            guard.views.push((Arc::downgrade(&pending.snapshot), snapshot_charge));
+            guard.live_count = guard.live_count.saturating_add(1);
+            guard.live_bytes = guard.live_bytes.saturating_add(snapshot_charge);
+            pending.snapshot._retention_guard =
+                Some(SnapshotRetentionGuard::new(self.state, snapshot_charge));
             if self.count_reserved {
                 guard.reserved_count = guard.reserved_count.saturating_sub(1);
                 self.count_reserved = false;
@@ -1327,7 +1422,7 @@ impl<'a> RetentionReservation<'a> {
             guard.record_peak();
         }
         drop(to_drop_cache);
-        Ok(pending.snapshot)
+        Ok(Arc::new(pending.snapshot))
     }
 }
 
@@ -1456,10 +1551,7 @@ impl PublicationClient {
     #[must_use]
     pub fn reader_budget_snapshot_for_test(&self) -> (usize, usize, usize, usize) {
         match self.retained_views.lock() {
-            Ok(mut g) => {
-                g.prune();
-                (g.live_bytes(), g.reserved_bytes, g.idle_scratch_bytes, g.cache_bytes)
-            }
+            Ok(g) => (g.live_bytes(), g.reserved_bytes, g.idle_scratch_bytes, g.cache_bytes),
             Err(_) => (0, 0, 0, 0),
         }
     }
@@ -1685,11 +1777,11 @@ impl PublicationClient {
             };
 
             let pending = PendingSnapshot {
-                snapshot: Arc::new(FrozenExecutionSnapshot::from_verified_snapshot_parts(
+                snapshot: FrozenExecutionSnapshot::from_verified_snapshot_parts(
                     parts,
                     copied_at_mono_ns,
                     Some(Arc::clone(&self.health)),
-                )),
+                ),
                 accounts_ticket,
             };
 
@@ -1962,8 +2054,8 @@ mod tests {
 
     use crate::publication::codec::{
         CompletionFacts, PublicationCodec, PublicationInputs, VerifiedCompletion,
-        VerifiedPublication, compute_account_events_digest, compute_delta_digest,
-        compute_key_counts_digest,
+        VerifiedParentBinding, VerifiedPublication, compute_account_events_digest,
+        compute_delta_digest, compute_key_counts_digest,
     };
     use crate::publication::control::{
         current_euid, format_generation_file_name, monotonic_now_ns,
@@ -2304,6 +2396,7 @@ mod tests {
                     delta_accounts: delta_100,
                 }],
             }),
+            parent: None,
             published_mono_ns: 1_004_002,
             publish_ingress_high_seq: 1004,
             revocation_epoch: 1,
@@ -2651,6 +2744,21 @@ mod tests {
         assert_eq!(third.identity().generation, 1);
     }
 
+    fn path_proof_reservation_bytes_for_test(path: Option<&PathProof>) -> usize {
+        let Some(p) = path else {
+            return 0;
+        };
+        let mut total = p.nodes.len() * std::mem::size_of::<PathProofNode>();
+        for node in &p.nodes {
+            total += node.key_counts.len() * std::mem::size_of::<KeyCountRecord>();
+            total += node.delta_accounts.len() * std::mem::size_of::<OwnedAccountRecord>();
+            for delta in &node.delta_accounts {
+                total += delta.data.len();
+            }
+        }
+        total
+    }
+
     #[test]
     fn p2_03_three_concurrent_acquires_enforce_bytes_cap_and_refund_on_failure() {
         let sandbox = ReaderSandbox::new("p203byt");
@@ -2679,6 +2787,8 @@ mod tests {
             prep.validated().header().total_account_data_len as usize,
         )
         .expect("single accounts reserve");
+        let single_path_proof_reserve =
+            path_proof_reservation_bytes_for_test(prep.validated().path_proof());
         writer.publish(prep).expect("publish gen 1");
 
         let mut cfg = PublicationClientConfig::with_defaults(
@@ -2690,9 +2800,11 @@ mod tests {
         );
         // Allow 4 snapshot slots so threads pass slot reservation and contend strictly on bytes
         // cap: enough for 1 retained snapshot (file_len) + 1 concurrent acquire's scratch
-        // (file_len) + copied accounts (single_accounts_reserve), strictly < 3x file_len (P1-08).
+        // (file_len) + copied accounts (single_accounts_reserve) + transient PathProof decode
+        // (single_path_proof_reserve), strictly < 3x file_len (P1-08 / N1-07).
         cfg.max_retained_snapshots = 4;
-        cfg.max_retained_snapshot_bytes = single_file_len * 2 + single_accounts_reserve;
+        cfg.max_retained_snapshot_bytes =
+            single_file_len * 2 + single_accounts_reserve + single_path_proof_reserve;
         assert!(cfg.max_retained_snapshot_bytes < single_file_len * 3);
         let client = Arc::new(PublicationClient::connect(cfg).expect("connect client"));
 
@@ -3015,6 +3127,7 @@ mod tests {
                     delta_accounts: delta_100,
                 }],
             }),
+            parent: None,
             published_mono_ns: 1_004_002,
             publish_ingress_high_seq: 1004,
             revocation_epoch: 1,
@@ -3364,9 +3477,10 @@ mod tests {
         boot: &PublicationInputs,
         generation: u64,
         slot: u64,
-        parent_publication_id: [u8; 32],
+        parent: VerifiedParentBinding,
         g1_data: Vec<u8>,
     ) -> PublicationInputs {
+        let parent_publication_id = parent.publication_id();
         let bank = make_bank(slot);
         let g1_seq = slot * 10 + 2;
         let clock_seq = slot * 10 + 3;
@@ -3457,6 +3571,7 @@ mod tests {
             key_counts: kc,
             baselines: boot.baselines.clone(),
             path_proof: None,
+            parent: Some(parent),
             published_mono_ns: (clock_seq + 3) * 1000,
             publish_ingress_high_seq: clock_seq + 2,
             revocation_epoch: boot.revocation_epoch,
@@ -3480,15 +3595,15 @@ mod tests {
         let limits = Limits::hard_limits();
         let boot = make_c6_c7_bootstrap_inputs(limits, vec![0x11; 16]);
         let boot_pub = VerifiedPublication::verify(boot.clone()).expect("verify gen 1");
+        let gen1_parent = boot_pub.parent_binding().expect("gen 1 parent binding");
         let (gen1_bytes, boot_page) = boot_pub.into_parts();
-        let gen1_pub_id = boot_page.identity().publication_id;
         let gen1_bl0_req_off = boot_page.baselines()[0].record.request_offset;
 
         let gen2_inputs =
-            make_c6_c7_descendant_inputs(&boot, 2, 101, gen1_pub_id, vec![0x22; 4096]);
+            make_c6_c7_descendant_inputs(&boot, 2, 101, gen1_parent, vec![0x22; 4096]);
         let gen2_pub = VerifiedPublication::verify(gen2_inputs.clone()).expect("verify gen 2");
+        let gen2_parent = gen2_pub.parent_binding().expect("gen 2 parent binding");
         let (gen2_bytes, gen2_page) = gen2_pub.into_parts();
-        let gen2_pub_id = gen2_page.identity().publication_id;
         let gen2_bl_table_off = gen2_page.header().baseline_offset as usize;
         let gen2_bl0_req_off = gen2_page.baselines()[0].record.request_offset;
         let gen2_bl1_resp_off = gen2_page.baselines()[1].record.response_offset;
@@ -3579,15 +3694,18 @@ mod tests {
         drop(snap2);
 
         // Publish gen 3, corrupt cached raw_request byte -> must fail closed (never silently pass).
-        let gen3_inputs = make_c6_c7_descendant_inputs(&boot, 3, 102, gen2_pub_id, vec![0x33; 64]);
+        let gen3_inputs = make_c6_c7_descendant_inputs(&boot, 3, 102, gen2_parent, vec![0x33; 64]);
         sync_watermarks(&writer, &gen3_inputs);
         writer.publish(prepare_inputs(gen3_inputs)).expect("publish gen 3");
         client.corrupt_baseline_cache_request_for_test(0, 0);
         let err = client
             .acquire_latest(&manifest)
             .expect_err("corrupted cached baseline request must fail closed");
+        // N2-03: the file's own request matches its local request_sha256, so canonical order
+        // reports the epoch baseline cache consistency mismatch as DigestMismatch("baselines")
+        // at the end-of-loop position (never silently accepting the drift) and clears the cache.
         assert!(
-            matches!(err, PublicationError::DigestMismatch { section: "baseline_request" }),
+            matches!(err, PublicationError::DigestMismatch { section: "baselines" }),
             "unexpected error for corrupted cached request: {err:?}"
         );
         assert!(
@@ -3633,17 +3751,17 @@ mod tests {
         let limits = Limits::hard_limits();
         let boot = make_c6_c7_bootstrap_inputs(limits, vec![0x11; 16]);
         let boot_pub = VerifiedPublication::verify(boot.clone()).expect("verify gen 1");
-        let gen1_pub_id = boot_pub.validated().identity().publication_id;
+        let gen1_parent = boot_pub.parent_binding().expect("gen 1 parent binding");
         let gen1_file_len = boot_pub.validated().file_len() as usize;
 
         let gen2_inputs =
-            make_c6_c7_descendant_inputs(&boot, 2, 101, gen1_pub_id, vec![0x22; 12288]);
+            make_c6_c7_descendant_inputs(&boot, 2, 101, gen1_parent, vec![0x22; 12288]);
         let gen2_pub = VerifiedPublication::verify(gen2_inputs.clone()).expect("verify gen 2");
-        let gen2_pub_id = gen2_pub.validated().identity().publication_id;
+        let gen2_parent = gen2_pub.parent_binding().expect("gen 2 parent binding");
         let gen2_file_len = gen2_pub.validated().file_len() as usize;
         assert!(gen2_file_len > gen1_file_len, "gen 2 must be larger than gen 1");
 
-        let gen3_inputs = make_c6_c7_descendant_inputs(&boot, 3, 102, gen2_pub_id, vec![0x33; 32]);
+        let gen3_inputs = make_c6_c7_descendant_inputs(&boot, 3, 102, gen2_parent, vec![0x33; 32]);
         let gen3_pub = VerifiedPublication::verify(gen3_inputs.clone()).expect("verify gen 3");
         let gen3_file_len = gen3_pub.validated().file_len() as usize;
         assert!(gen3_file_len < gen2_file_len, "gen 3 must be smaller than gen 2");
@@ -3800,7 +3918,19 @@ mod tests {
     #[test]
     fn p1_08_concurrent_cold_cache_acquires_at_barrier_respect_quota() {
         let limits = Limits::hard_limits();
-        let boot = make_c6_c7_bootstrap_inputs(limits, vec![0x11; 64]);
+        let mut boot = make_c6_c7_bootstrap_inputs(limits, vec![0x11; 64]);
+        // Pad batch 0 baseline response so `cache_bytes > 2 * path_proof_reserve` while keeping
+        // `file_len` modest, letting Part A and Part B contend strictly on baseline cache quota
+        // after N1-07 budgets transient PathProof decoding.
+        let padded_resp = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"context\":{{\"slot\":99}},\"value\":[null,null],\"pad\":\"{}\"}}}}",
+            "x".repeat(3072)
+        )
+        .into_bytes();
+        boot.baselines[0].record.response_len = padded_resp.len() as u64;
+        boot.baselines[0].record.response_sha256 = raw_sha256(&padded_resp);
+        boot.baselines[0].raw_response = padded_resp;
+
         let boot_pub = VerifiedPublication::verify(boot.clone()).expect("verify gen 1");
         let file_len = boot_pub.validated().file_len() as usize;
         let accounts_reserve = accounts_reservation_bytes(
@@ -3808,10 +3938,13 @@ mod tests {
             boot_pub.validated().header().total_account_data_len as usize,
         )
         .expect("accounts reserve");
+        let path_proof_reserve =
+            path_proof_reservation_bytes_for_test(boot_pub.validated().path_proof());
         let (_, warm_cache) =
             PublicationCodec::decode_for_snapshot(&boot_pub.into_parts().0, None, usize::MAX)
                 .expect("probe cache size");
         let cache_bytes = warm_cache.expect("warm cache").capacity_bytes();
+        assert!(cache_bytes > 2 * path_proof_reserve);
 
         let sandbox = ReaderSandbox::new("p108bar");
         let socket_path = sandbox.path().join("c.sock");
@@ -3831,9 +3964,9 @@ mod tests {
             Arc::new(LsManifest::new(boot.manifest.clone(), &boot.limits).expect("manifest"));
         writer.publish(prepare_inputs(boot.clone())).expect("publish gen 1");
 
-        // Part A: quota sized for exactly ONE cold-cache acquire (scratch + accounts + cache).
-        // Two cold-cache acquires released simultaneously from a barrier must never exceed quota;
-        // the second fails with ResourceLimit.
+        // Part A: quota sized for exactly ONE cold-cache acquire (scratch + accounts +
+        // max(path_proof, cache) == scratch + accounts + cache). Two cold-cache acquires released
+        // simultaneously from a barrier must never exceed quota; the second fails with ResourceLimit.
         let quota_for_one = file_len + accounts_reserve + cache_bytes;
         assert!(quota_for_one < 2 * (file_len + accounts_reserve));
         let mut cfg_one = PublicationClientConfig::with_defaults(
@@ -3886,10 +4019,14 @@ mod tests {
         client_one.disconnect().expect("disconnect client_one");
 
         // Part B: quota sized for TWO concurrent acquires (2x scratch + 2x accounts) + ONLY ONE
-        // candidate baseline cache. Both threads pause at a barrier right before decode so both
-        // see a cold cache at once; atomic reservation ensures at most one allocates the candidate
-        // cache and peak accounted bytes never exceed the quota.
-        let quota_two_one_cache = 2 * (file_len + accounts_reserve) + cache_bytes;
+        // candidate baseline cache + ONE concurrent transient PathProof (since thread 1 may reserve
+        // the candidate baseline cache while thread 2 is still decoding PathProof; cache_bytes >
+        // 2 * path_proof_reserve keeps quota strictly below 2x candidate caches). Both threads
+        // pause at a barrier right before decode so both see a cold cache at once; atomic
+        // reservation ensures at most one allocates the candidate cache and peak accounted bytes
+        // never exceed the quota under any thread interleaving.
+        let quota_two_one_cache =
+            2 * (file_len + accounts_reserve) + path_proof_reserve + cache_bytes;
         assert!(quota_two_one_cache < 2 * (file_len + accounts_reserve) + 2 * cache_bytes);
         let mut cfg_two = PublicationClientConfig::with_defaults(
             writer.coverage_dir().to_path_buf(),
@@ -3945,7 +4082,15 @@ mod tests {
     #[case::quota_failure_accounts("quota_failure_accounts")]
     fn p1_08_used_bytes_return_to_pre_acquire_value_on_all_paths(#[case] path: &str) {
         let limits = Limits::hard_limits();
-        let boot = make_c6_c7_bootstrap_inputs(limits, vec![0x11; 64]);
+        let mut boot = make_c6_c7_bootstrap_inputs(limits, vec![0x11; 64]);
+        let padded_resp = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"context\":{{\"slot\":99}},\"value\":[null,null],\"pad\":\"{}\"}}}}",
+            "y".repeat(2048)
+        )
+        .into_bytes();
+        boot.baselines[0].record.response_len = padded_resp.len() as u64;
+        boot.baselines[0].record.response_sha256 = raw_sha256(&padded_resp);
+        boot.baselines[0].raw_response = padded_resp;
         let boot_pub = VerifiedPublication::verify(boot.clone()).expect("verify gen 1");
         let file_len = boot_pub.validated().file_len() as usize;
         let accounts_reserve = accounts_reservation_bytes(
@@ -3953,6 +4098,8 @@ mod tests {
             boot_pub.validated().header().total_account_data_len as usize,
         )
         .expect("accounts reserve");
+        let path_proof_reserve =
+            path_proof_reservation_bytes_for_test(boot_pub.validated().path_proof());
         let accounts_tbl_off = boot_pub.validated().header().accounts_offset as usize;
         let clock_off = boot_pub.validated().accounts()[2].record.data_offset as usize;
         let (_, warm_cache) =
@@ -3997,8 +4144,9 @@ mod tests {
 
         match path {
             "success_no_parking" => {
-                // Quota fits scratch + accounts, NOT scratch + accounts + cache and NOT live + parked scratch.
-                let cap = file_len + accounts_reserve;
+                // Quota fits scratch + accounts + transient PathProof, NOT scratch + accounts +
+                // cache and NOT live + parked scratch (N1-07).
+                let cap = file_len + accounts_reserve + path_proof_reserve;
                 assert!(cap < file_len * 2);
                 assert!(cap < file_len + accounts_reserve + cache_bytes);
                 let client = make_client(cap);
@@ -4107,10 +4255,10 @@ mod tests {
         let limits = Limits::hard_limits();
         let boot = make_c6_c7_bootstrap_inputs(limits, vec![0x11; 16]);
         let boot_pub = VerifiedPublication::verify(boot.clone()).expect("verify gen 1");
-        let (gen1_bytes, boot_page) = boot_pub.into_parts();
-        let gen1_pub_id = boot_page.identity().publication_id;
+        let gen1_parent = boot_pub.parent_binding().expect("gen 1 parent binding");
+        let (gen1_bytes, _boot_page) = boot_pub.into_parts();
 
-        let gen2_inputs = make_c6_c7_descendant_inputs(&boot, 2, 101, gen1_pub_id, vec![0x22; 128]);
+        let gen2_inputs = make_c6_c7_descendant_inputs(&boot, 2, 101, gen1_parent, vec![0x22; 128]);
         let gen2_pub = VerifiedPublication::verify(gen2_inputs).expect("verify gen 2");
         let (gen2_bytes, gen2_page) = gen2_pub.into_parts();
         let bl_table_off = gen2_page.header().baseline_offset as usize;
@@ -4199,9 +4347,10 @@ mod tests {
         .expect("create writer");
         sync_watermarks(&writer, &boot);
         let manifest = LsManifest::new(boot.manifest.clone(), &boot.limits).expect("manifest");
-        let gen1_pub = writer.publish(prepare_inputs(boot.clone())).expect("publish gen 1");
-        let gen2 =
-            make_c6_c7_descendant_inputs(&boot, 2, 101, gen1_pub.publication_id, vec![0x44; 128]);
+        let prep1 = prepare_inputs(boot.clone());
+        let gen1_parent = prep1.parent_binding().expect("gen 1 parent binding");
+        let _gen1_pub = writer.publish(prep1).expect("publish gen 1");
+        let gen2 = make_c6_c7_descendant_inputs(&boot, 2, 101, gen1_parent, vec![0x44; 128]);
 
         let cfg = PublicationClientConfig::with_defaults(
             writer.coverage_dir().to_path_buf(),
@@ -4275,10 +4424,10 @@ mod tests {
         let limits = Limits::hard_limits();
         let boot = make_c6_c7_bootstrap_inputs(limits, vec![0x11; 16]);
         let boot_pub = VerifiedPublication::verify(boot.clone()).expect("verify gen 1");
-        let (gen1_bytes, boot_page) = boot_pub.into_parts();
-        let gen1_pub_id = boot_page.identity().publication_id;
+        let gen1_parent = boot_pub.parent_binding().expect("gen 1 parent binding");
+        let (gen1_bytes, _boot_page) = boot_pub.into_parts();
 
-        let gen2_inputs = make_c6_c7_descendant_inputs(&boot, 2, 101, gen1_pub_id, vec![0x22; 128]);
+        let gen2_inputs = make_c6_c7_descendant_inputs(&boot, 2, 101, gen1_parent, vec![0x22; 128]);
         let gen2_pub = VerifiedPublication::verify(gen2_inputs).expect("verify gen 2");
         let (gen2_bytes, gen2_page) = gen2_pub.into_parts();
 
@@ -4403,7 +4552,9 @@ mod tests {
         const DATA_BYTES: usize = 16_750_000;
         const BASELINE_BYTES: usize = 23_047_411;
 
-        let make_scale_inputs = |generation: u64, parent: [u8; 32]| -> PublicationInputs {
+        let make_scale_inputs = |generation: u64,
+                                 parent: Option<VerifiedParentBinding>|
+         -> PublicationInputs {
             let slot = 99 + generation;
             let seq = slot * 10 + 2;
             let bank = BankRecord {
@@ -4535,7 +4686,9 @@ mod tests {
                 first_account_seq: seq,
                 last_account_seq: seq,
                 duplicate_account_callbacks: 0,
-                parent_publication_id: parent,
+                parent_publication_id: parent
+                    .as_ref()
+                    .map_or([0u8; 32], VerifiedParentBinding::publication_id),
                 account_events_digest: compute_account_events_digest(&events).expect("events"),
                 transactions_digest: hash_transactions(&[]).expect("txs"),
                 entries_digest: hash_entries(&[]).expect("entries"),
@@ -4595,6 +4748,7 @@ mod tests {
                 } else {
                     None
                 },
+                parent,
                 published_mono_ns: monotonic_now_ns().expect("mono clock"),
                 publish_ingress_high_seq: seq + 3,
                 revocation_epoch: 1,
@@ -4602,11 +4756,11 @@ mod tests {
         };
 
         let gen1_pub =
-            VerifiedPublication::verify(make_scale_inputs(1, [0; 32])).expect("verify gen 1");
-        let (gen1_bytes, gen1_page) = gen1_pub.into_parts();
-        let gen2_pub =
-            VerifiedPublication::verify(make_scale_inputs(2, gen1_page.identity().publication_id))
-                .expect("verify gen 2");
+            VerifiedPublication::verify(make_scale_inputs(1, None)).expect("verify gen 1");
+        let gen1_parent = gen1_pub.parent_binding().expect("gen 1 parent binding");
+        let (gen1_bytes, _gen1_page) = gen1_pub.into_parts();
+        let gen2_pub = VerifiedPublication::verify(make_scale_inputs(2, Some(gen1_parent)))
+            .expect("verify gen 2");
         let (gen2_bytes, _) = gen2_pub.into_parts();
         let file_len = gen2_bytes.len();
         assert!(file_len > 38 * 1024 * 1024, "expected ~40 MiB file, got {file_len}");
@@ -4680,5 +4834,517 @@ mod tests {
             "RW3-A1 full-scale decode ({KEYS} keys, {BATCHES} batches, {file_len} bytes, runs={runs}):\n  serial   p50={s_p50:.3} ms  p95={s_p95:.3} ms  min={s_min:.3} ms  max={s_max:.3} ms\n  parallel p50={p_p50:.3} ms  p95={p_p95:.3} ms  min={p_min:.3} ms  max={p_max:.3} ms\n  delta    {:.3} ms ({speedup_pct:.2}%)",
             s_p50 - p_p50
         );
+    }
+
+    #[rstest]
+    fn rev_rw3_path_decode_and_last_drop_quota_rejects_long_path_without_over_allocation() {
+        let limits = Limits::hard_limits();
+        let mut boot = make_c6_c7_bootstrap_inputs(limits, vec![0x11; 16 * 1024]);
+        // Build a 6-node normalization path (slots 95..=100) where each node overwrites g1 with a
+        // 16 KiB payload (~96 KiB total path delta payloads vs 16 KiB final account table).
+        boot.activation_slot_exclusive = 94;
+        boot.manifest[0].max_data_len = 32 * 1024;
+        for bl in &mut boot.baselines {
+            bl.record.context_slot = 95;
+            bl.record.resolved_bank_id = 95;
+        }
+        let g1_key = boot.manifest[0].key;
+        let g2_key = boot.manifest[1].key;
+        let tx_empty = hash_transactions(&[]).expect("tx empty");
+        let ent_empty = hash_entries(&[]).expect("ent empty");
+
+        let mut nodes = Vec::new();
+        let mut final_g1 = boot.accounts[0].clone();
+        let mut final_clock = boot.accounts[2].clone();
+        let mut final_kc = Vec::new();
+        let mut final_delta = Vec::new();
+        let mut final_events_digest = [0u8; 32];
+        let mut final_g1_seq = 0u64;
+        let mut final_clk_seq = 0u64;
+
+        for (step, slot) in (95u64..=100u64).enumerate() {
+            let mut bank = make_bank(slot);
+            if step == 0 {
+                bank.flags = 0;
+                bank.parent_bank_id = 0;
+            }
+            let g1_seq = slot * 10 + 1;
+            let clk_seq = slot * 10 + 2;
+            let data = vec![(0x20 + step) as u8; 16 * 1024];
+            let g1_acc = OwnedAccountRecord {
+                record: AccountRecord {
+                    key: g1_key,
+                    owner: [0x11u8; 32],
+                    lamports: 1_000 + step as u64,
+                    rent_epoch: 1,
+                    data_offset: 0,
+                    data_len: data.len() as u64,
+                    last_write_slot: slot,
+                    last_write_bank_id: slot,
+                    write_version: slot,
+                    baseline_observed_slot: 0,
+                    baseline_observed_bank_id: 0,
+                    covered_observed_seq: g1_seq,
+                    signature: [0u8; 64],
+                    data_sha256: raw_sha256(&data),
+                    state: AccountState::Present,
+                    source_kind: AccountSourceKind::CommittedStore,
+                    executable: false,
+                    flags: ACCOUNT_FLAG_LAST_WRITE_PAIR | ACCOUNT_FLAG_WRITE_VERSION,
+                },
+                data,
+            };
+            let mut clk_acc = make_clock_acc(slot);
+            clk_acc.record.covered_observed_seq = clk_seq;
+
+            let kc = vec![
+                KeyCountRecord {
+                    key: g1_key,
+                    admitted: 1,
+                    retained: 1,
+                    last_ingress_seq: g1_seq,
+                    selected_write_version: slot,
+                },
+                KeyCountRecord {
+                    key: g2_key,
+                    admitted: 0,
+                    retained: 0,
+                    last_ingress_seq: 0,
+                    selected_write_version: 0,
+                },
+                KeyCountRecord {
+                    key: CLOCK_SYSVAR_KEY,
+                    admitted: 1,
+                    retained: 1,
+                    last_ingress_seq: clk_seq,
+                    selected_write_version: slot,
+                },
+            ];
+            let delta = vec![g1_acc.clone(), clk_acc.clone()];
+            let events_digest = compute_account_events_digest(&[
+                (g1_seq, g1_seq * 1000, g1_acc.clone()),
+                (clk_seq, clk_seq * 1000, clk_acc.clone()),
+            ])
+            .expect("node events digest");
+            let comp = CompletionRecord {
+                kind: CompletionKind::DeltaProof,
+                checks: COMPLETION_CHECKS_FULL,
+                account_fence_seq: clk_seq + 1,
+                admitted_account_callbacks: 2,
+                retained_account_callbacks: 2,
+                signed_callbacks: 0,
+                null_callbacks: 2,
+                expected_transactions: 0,
+                observed_transactions: 0,
+                expected_entries: 0,
+                observed_entries: 0,
+                first_account_seq: g1_seq,
+                last_account_seq: clk_seq,
+                distinct_changed_keys: 2,
+                duplicate_account_callbacks: 0,
+                parent_publication_id: [0u8; 32],
+                baseline_root_digest: [0u8; 32],
+                key_counts_digest: compute_key_counts_digest(&kc).expect("kc digest"),
+                account_events_digest: events_digest,
+                transactions_digest: tx_empty,
+                entries_digest: ent_empty,
+                delta_digest: compute_delta_digest(&delta).expect("delta digest"),
+                blockmeta_digest: hash_blockmeta(&bank, 0, 0),
+                processed_digest: hash_processed(&bank),
+                footer_digest: [0u8; 32],
+                normalization_path_digest: [0u8; 32],
+                first_account_mono_ns: g1_seq * 1000,
+                last_account_mono_ns: clk_seq * 1000,
+                seal_mono_ns: (clk_seq + 2) * 1000,
+                error_code: 0,
+                flags: COMPLETION_FLAG_HAS_ACCOUNT_CALLBACKS,
+            };
+            if slot == 100 {
+                final_g1 = g1_acc;
+                final_clock = clk_acc;
+                final_kc = kc.clone();
+                final_delta = delta.clone();
+                final_events_digest = events_digest;
+                final_g1_seq = g1_seq;
+                final_clk_seq = clk_seq;
+            }
+            nodes.push(PathProofNode {
+                bank,
+                completion: comp,
+                key_counts: kc,
+                delta_accounts: delta,
+            });
+        }
+
+        let bank_100 = make_bank(100);
+        boot.bank = bank_100;
+        boot.accounts[0] = final_g1;
+        boot.accounts[2] = final_clock;
+        boot.key_counts = final_kc.clone();
+        boot.path_proof = Some(PathProof { nodes });
+        let top_facts = CompletionFacts {
+            kind: CompletionKind::BootstrapRoot,
+            account_fence_seq: final_clk_seq + 1,
+            signed_callbacks: 0,
+            null_callbacks: 2,
+            expected_transactions: 0,
+            observed_transactions: 0,
+            expected_entries: 0,
+            observed_entries: 0,
+            first_account_seq: final_g1_seq,
+            last_account_seq: final_clk_seq,
+            duplicate_account_callbacks: 0,
+            parent_publication_id: [0u8; 32],
+            account_events_digest: final_events_digest,
+            transactions_digest: tx_empty,
+            entries_digest: ent_empty,
+            first_account_mono_ns: final_g1_seq * 1000,
+            last_account_mono_ns: final_clk_seq * 1000,
+            seal_mono_ns: (final_clk_seq + 2) * 1000,
+        };
+        boot.completion = VerifiedCompletion::verify(
+            &top_facts,
+            &boot.bank,
+            &boot.manifest,
+            &boot.key_counts,
+            &final_delta,
+            &boot.limits,
+        )
+        .expect("verify long-path bootstrap completion");
+
+        let boot_pub = VerifiedPublication::verify(boot.clone()).expect("verify long-path boot");
+        let file_len = boot_pub.file_len() as usize;
+        let acc_data_bytes = boot_pub.validated().header().total_account_data_len as usize;
+        let acc_res = accounts_reservation_bytes(boot.manifest.len(), acc_data_bytes)
+            .expect("accounts reservation");
+
+        let sandbox = ReaderSandbox::new("n107path");
+        let socket_path = sandbox.path().join("c.sock");
+        let writer = PublicationWriter::create(PublicationWriterConfig {
+            data_root: sandbox.path().join("d"),
+            socket_path: socket_path.clone(),
+            source: boot.source,
+            limits: boot.limits,
+            coverage_epoch: boot.coverage_epoch,
+            manifest: boot.manifest.clone(),
+            consumer_uid: current_euid(),
+            initial_heartbeat_mono_ns: monotonic_now_ns().expect("monotonic clock"),
+        })
+        .expect("create writer");
+        sync_watermarks(&writer, &boot);
+        let manifest = LsManifest::new(boot.manifest.clone(), &boot.limits).expect("manifest");
+        writer
+            .publish(PublicationWriter::verify_and_prepare(boot_pub).expect("prepare"))
+            .expect("publish long-path boot");
+
+        // Tight budget: covers copy scratch + accounts + 8 KiB slack, but NOT the ~96 KiB of
+        // materialized PathProof nodes/deltas. Must reject with typed ResourceLimit and NEVER
+        // exceed tight_quota in peak accounted bytes.
+        let tight_quota = file_len + acc_res + 8 * 1024;
+        let mut tight_cfg = PublicationClientConfig::with_defaults(
+            writer.coverage_dir().to_path_buf(),
+            socket_path.clone(),
+            boot.source.source_uuid,
+            boot.source.os_boot_id,
+            boot.coverage_epoch,
+        );
+        tight_cfg.max_retained_snapshot_bytes = tight_quota;
+        let tight_client = PublicationClient::connect(tight_cfg).expect("connect tight client");
+        let err = tight_client
+            .acquire_latest(&manifest)
+            .expect_err("long-path BootstrapRoot under tight budget must fail with ResourceLimit");
+        assert!(
+            matches!(
+                err,
+                PublicationError::ResourceLimit { resource: "reader_retained_snapshot_bytes", .. }
+            ),
+            "expected reader_retained_snapshot_bytes ResourceLimit, got {err:?}"
+        );
+        let peak_tight = tight_client.reader_peak_accounted_bytes_for_test();
+        assert!(
+            peak_tight <= tight_quota,
+            "peak accounted bytes {peak_tight} exceeded tight quota {tight_quota}"
+        );
+        let (live_after, res_after, _, _) = tight_client.reader_budget_snapshot_for_test();
+        assert_eq!(live_after, 0);
+        assert_eq!(res_after, 0, "failed path-proof acquire must refund all reserved bytes");
+        tight_client.disconnect().expect("disconnect tight");
+
+        // Ample budget: covers scratch + accounts + full PathProof + baseline cache -> succeeds,
+        // peak accounted <= ample_quota, and transient PathProof bytes are fully refunded.
+        let ample_quota = file_len + acc_res + 256 * 1024;
+        let mut ample_cfg = PublicationClientConfig::with_defaults(
+            writer.coverage_dir().to_path_buf(),
+            socket_path,
+            boot.source.source_uuid,
+            boot.source.os_boot_id,
+            boot.coverage_epoch,
+        );
+        ample_cfg.max_retained_snapshot_bytes = ample_quota;
+        let ample_client = PublicationClient::connect(ample_cfg).expect("connect ample client");
+        let snap = ample_client
+            .acquire_latest(&manifest)
+            .expect("long-path BootstrapRoot under ample budget must succeed");
+        assert_eq!(snap.identity().generation, 1);
+        let peak_ample = ample_client.reader_peak_accounted_bytes_for_test();
+        assert!(
+            peak_ample > tight_quota && peak_ample <= ample_quota,
+            "ample peak {peak_ample} must reflect budgeted path decode (> {tight_quota}) and stay <= {ample_quota}"
+        );
+        let (_, res_ok, _, _) = ample_client.reader_budget_snapshot_for_test();
+        assert_eq!(res_ok, 0, "transient path-proof bytes must be refunded after decode");
+        drop(snap);
+        ample_client.disconnect().expect("disconnect ample");
+    }
+
+    #[rstest]
+    #[case::snapshot_count_cap(true)]
+    #[case::snapshot_bytes_cap(false)]
+    fn rev_rw3_path_decode_and_last_drop_quota_blocks_concurrent_reservation_until_payload_drops(
+        #[case] test_count_cap: bool,
+    ) {
+        let limits = Limits::hard_limits();
+        let boot = make_c6_c7_bootstrap_inputs(limits, vec![0x55; 6 * 1024]);
+        let boot_pub = VerifiedPublication::verify(boot.clone()).expect("verify gen 1");
+        let file_len = boot_pub.file_len() as usize;
+        let acc_data_bytes = boot_pub.validated().header().total_account_data_len as usize;
+        let acc_res = accounts_reservation_bytes(boot.manifest.len(), acc_data_bytes)
+            .expect("accounts reservation");
+
+        let sandbox = ReaderSandbox::new(if test_count_cap { "n107cnt" } else { "n107byt" });
+        let socket_path = sandbox.path().join("c.sock");
+        let writer = PublicationWriter::create(PublicationWriterConfig {
+            data_root: sandbox.path().join("d"),
+            socket_path: socket_path.clone(),
+            source: boot.source,
+            limits: boot.limits,
+            coverage_epoch: boot.coverage_epoch,
+            manifest: boot.manifest.clone(),
+            consumer_uid: current_euid(),
+            initial_heartbeat_mono_ns: monotonic_now_ns().expect("monotonic clock"),
+        })
+        .expect("create writer");
+        sync_watermarks(&writer, &boot);
+        let manifest = LsManifest::new(boot.manifest.clone(), &boot.limits).expect("manifest");
+        writer
+            .publish(PublicationWriter::verify_and_prepare(boot_pub).expect("prepare"))
+            .expect("publish gen 1");
+
+        // Size bytes cap for single-acquire peak (file_len + acc_res + 4 KiB path slack) when
+        // testing the byte cap: fits one acquire (~22 KiB), but cannot fit a second concurrent
+        // acquire (~32 KiB) while the first snapshot's 12 KiB live charge is still dropping.
+        let one_acquire_quota = file_len + acc_res + 4 * 1024;
+        let mut cfg = PublicationClientConfig::with_defaults(
+            writer.coverage_dir().to_path_buf(),
+            socket_path,
+            boot.source.source_uuid,
+            boot.source.os_boot_id,
+            boot.coverage_epoch,
+        );
+        if test_count_cap {
+            cfg.max_retained_snapshots = 1;
+            cfg.max_retained_snapshot_bytes = one_acquire_quota * 4;
+        } else {
+            cfg.max_retained_snapshots = 2;
+            cfg.max_retained_snapshot_bytes = one_acquire_quota;
+        }
+
+        let client = PublicationClient::connect(cfg).expect("connect client");
+        let observer = client.retained_state_observer_for_test();
+        let snap = client.acquire_latest(&manifest).expect("initial acquire");
+        let weak = Arc::downgrade(&snap);
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        snap.set_drop_hook_for_test(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        });
+
+        let dropper = std::thread::spawn(move || {
+            drop(snap);
+        });
+        entered_rx.recv().expect("dropper must enter FrozenExecutionSnapshot destructor");
+
+        // At this exact barrier point, Arc::strong_count has ALREADY dropped to 0, while the
+        // snapshot's payload (`accounts`) has NOT yet finished dropping.
+        assert_eq!(weak.strong_count(), 0, "Weak::strong_count must already be 0 at drop barrier");
+        let (live_during_drop, _, _, _) = client.reader_budget_snapshot_for_test();
+        assert!(
+            live_during_drop >= file_len,
+            "live_bytes must remain charged ({live_during_drop} >= {file_len}) while payload destructor is still running"
+        );
+
+        let err = client
+            .acquire_latest(&manifest)
+            .expect_err("concurrent acquire must be rejected before payload drop completes");
+        if test_count_cap {
+            assert!(
+                matches!(
+                    err,
+                    PublicationError::ResourceLimit { resource: "reader_retained_snapshots", .. }
+                ),
+                "expected reader_retained_snapshots ResourceLimit during drop barrier, got {err:?}"
+            );
+        } else {
+            assert!(
+                matches!(
+                    err,
+                    PublicationError::ResourceLimit {
+                        resource: "reader_retained_snapshot_bytes",
+                        ..
+                    }
+                ),
+                "expected reader_retained_snapshot_bytes ResourceLimit during drop barrier, got {err:?}"
+            );
+        }
+
+        // Release the drop barrier and wait for payload destruction + retention guard drop.
+        release_tx.send(()).expect("release drop barrier");
+        dropper.join().expect("join dropper");
+
+        let (live_after_drop, res_after_drop, _, _) = client.reader_budget_snapshot_for_test();
+        assert_eq!(live_after_drop, 0, "live_bytes must refund once payload drop finishes");
+        assert_eq!(res_after_drop, 0);
+
+        let snap2 = client
+            .acquire_latest(&manifest)
+            .expect("acquire must succeed after payload destructor finishes");
+        assert_eq!(snap2.identity().generation, 1);
+
+        // Verify no strong Arc cycle: dropping client without disconnect frees RetainedViewsState
+        // even while snap2 is still held (SnapshotRetentionGuard holds Weak).
+        drop(client);
+        assert!(
+            !observer.is_alive(),
+            "RetainedViewsState must drop immediately when client is dropped (no strong cycle)"
+        );
+        drop(snap2);
+    }
+
+    #[rstest]
+    #[case::rehashed_req_plus_bad_resp_offset("rehashed_req_plus_bad_resp_offset")]
+    #[case::rehashed_req_plus_batch1_format_err("rehashed_req_plus_batch1_format_err")]
+    #[case::rehashed_req_plus_batch1_offset_err("rehashed_req_plus_batch1_offset_err")]
+    #[case::rehashed_resp_plus_batch1_format_err("rehashed_resp_plus_batch1_format_err")]
+    #[case::rehashed_req_only("rehashed_req_only")]
+    fn rev_rw3_warm_rehashed_request_error_order(#[case] scenario: &str) {
+        use crate::publication::layout::BASELINE_STRIDE;
+
+        let limits = Limits::hard_limits();
+        let boot = make_c6_c7_bootstrap_inputs(limits, vec![0x11; 16]);
+        let boot_pub = VerifiedPublication::verify(boot.clone()).expect("verify gen 1");
+        let gen1_parent = boot_pub.parent_binding().expect("gen 1 parent binding");
+        let (gen1_bytes, _boot_page) = boot_pub.into_parts();
+
+        let gen2_inputs = make_c6_c7_descendant_inputs(&boot, 2, 101, gen1_parent, vec![0x22; 128]);
+        let gen2_pub = VerifiedPublication::verify(gen2_inputs).expect("verify gen 2");
+        let (gen2_bytes, gen2_page) = gen2_pub.into_parts();
+        assert_eq!(gen2_page.baselines().len(), 2, "test requires 2 baseline batches");
+
+        let bl_table_off = gen2_page.header().baseline_offset as usize;
+        let bl0 = &gen2_page.baselines()[0].record;
+        let bl1 = &gen2_page.baselines()[1].record;
+        let bl0_req_off = bl0.request_offset as usize;
+        let bl0_req_len = bl0.request_len as usize;
+        let bl0_resp_off = bl0.response_offset as usize;
+        let bl0_resp_len = bl0.response_len as usize;
+
+        let (_parts1, opt_cache) =
+            PublicationCodec::decode_for_snapshot(&gen1_bytes, None, usize::MAX)
+                .expect("cold decode gen 1");
+        let warm_cache = opt_cache.expect("warm cache built from gen 1");
+
+        let mut mutated = gen2_bytes;
+        match scenario {
+            "rehashed_req_plus_bad_resp_offset" => {
+                // Replace batch 0 request content AND update its local request_sha256,
+                // then corrupt batch 0 response_offset (+8).
+                mutated[bl0_req_off] ^= 0x55;
+                let new_req_sha = raw_sha256(&mutated[bl0_req_off..bl0_req_off + bl0_req_len]);
+                mutated[bl_table_off + 64..bl_table_off + 96].copy_from_slice(&new_req_sha);
+                let bad_resp_off = (bl0.response_offset + 8).to_le_bytes();
+                mutated[bl_table_off + 48..bl_table_off + 56].copy_from_slice(&bad_resp_off);
+            }
+            "rehashed_req_plus_batch1_format_err" => {
+                // Replace batch 0 request content + local request_sha256,
+                // then corrupt batch 1 batch_id (bytes 0..8 of entry 1).
+                mutated[bl0_req_off] ^= 0x55;
+                let new_req_sha = raw_sha256(&mutated[bl0_req_off..bl0_req_off + bl0_req_len]);
+                mutated[bl_table_off + 64..bl_table_off + 96].copy_from_slice(&new_req_sha);
+                let bl1_off = bl_table_off + BASELINE_STRIDE;
+                mutated[bl1_off..bl1_off + 8].copy_from_slice(&99u64.to_le_bytes());
+            }
+            "rehashed_req_plus_batch1_offset_err" => {
+                // Replace batch 0 request content + local request_sha256,
+                // then make batch 1 request_offset non-canonical (+8).
+                mutated[bl0_req_off] ^= 0x55;
+                let new_req_sha = raw_sha256(&mutated[bl0_req_off..bl0_req_off + bl0_req_len]);
+                mutated[bl_table_off + 64..bl_table_off + 96].copy_from_slice(&new_req_sha);
+                let bl1_off = bl_table_off + BASELINE_STRIDE;
+                let bad_bl1_req_off = (bl1.request_offset + 8).to_le_bytes();
+                mutated[bl1_off + 32..bl1_off + 40].copy_from_slice(&bad_bl1_req_off);
+            }
+            "rehashed_resp_plus_batch1_format_err" => {
+                // Replace batch 0 response content + local response_sha256,
+                // then corrupt batch 1 batch_id.
+                mutated[bl0_resp_off] ^= 0x55;
+                let new_resp_sha = raw_sha256(&mutated[bl0_resp_off..bl0_resp_off + bl0_resp_len]);
+                mutated[bl_table_off + 96..bl_table_off + 128].copy_from_slice(&new_resp_sha);
+                let bl1_off = bl_table_off + BASELINE_STRIDE;
+                mutated[bl1_off..bl1_off + 8].copy_from_slice(&99u64.to_le_bytes());
+            }
+            "rehashed_req_only" => {
+                // Replace batch 0 request content + local request_sha256, no other error.
+                // Must report DigestMismatch("baselines") across full, cold, and warm paths.
+                mutated[bl0_req_off] ^= 0x55;
+                let new_req_sha = raw_sha256(&mutated[bl0_req_off..bl0_req_off + bl0_req_len]);
+                mutated[bl_table_off + 64..bl_table_off + 96].copy_from_slice(&new_req_sha);
+            }
+            other => panic!("unknown scenario: {other}"),
+        }
+        reseal_body_and_header_sha(&mut mutated);
+
+        let full_err = PublicationCodec::decode(&mutated)
+            .expect_err("full_page must reject self-consistent baseline tamper");
+        let cold_err = PublicationCodec::decode_for_snapshot(&mutated, None, usize::MAX)
+            .expect_err("cold_cache must reject self-consistent baseline tamper");
+        let warm_err = PublicationCodec::decode_for_snapshot(&mutated, Some(&warm_cache), 0)
+            .expect_err("warm_cache must reject self-consistent baseline tamper");
+
+        assert_eq!(
+            format!("{warm_err:?}"),
+            format!("{cold_err:?}"),
+            "scenario={scenario}: warm error must match cold error"
+        );
+        assert_eq!(
+            format!("{warm_err:?}"),
+            format!("{full_err:?}"),
+            "scenario={scenario}: warm error must match full_page error"
+        );
+        match scenario {
+            "rehashed_req_plus_bad_resp_offset" => {
+                assert!(matches!(
+                    warm_err,
+                    PublicationError::InvalidOffset { section: "baseline_response", .. }
+                ));
+            }
+            "rehashed_req_plus_batch1_format_err" | "rehashed_resp_plus_batch1_format_err" => {
+                assert!(matches!(warm_err, PublicationError::InvalidBaselineRecord { .. }));
+            }
+            "rehashed_req_plus_batch1_offset_err" => {
+                assert!(matches!(
+                    warm_err,
+                    PublicationError::InvalidOffset { section: "baseline_request", .. }
+                ));
+            }
+            "rehashed_req_only" => {
+                assert!(matches!(
+                    warm_err,
+                    PublicationError::DigestMismatch { section: "baselines" }
+                ));
+            }
+            _ => unreachable!(),
+        }
     }
 }

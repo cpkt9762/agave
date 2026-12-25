@@ -888,6 +888,96 @@ impl VerifiedEpochBaselines {
     }
 }
 
+/// Privately constructed, immutable direct-parent publication certificate used to bind
+/// unchanged accounts in a [`CompletionKind::Descendant`] publication to the exact direct parent
+/// head (N1-01).
+///
+/// All fields are private and no mutable accessors exist. Can only be obtained from a
+/// library-verified [`VerifiedPublication`], [`ValidatedPage`], or [`PreparedGeneration`] behind
+/// `feature = "producer"` (or `#[cfg(test)]`).
+#[cfg(any(test, feature = "producer"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedParentBinding {
+    epoch_key: EpochKey,
+    generation: u64,
+    publication_id: [u8; 32],
+    bank_slot: u64,
+    bank_id: u64,
+    bank_last_blockhash: [u8; 32],
+    canonical_account_headers: std::sync::Arc<[[u8; ACCOUNT_STRIDE]]>,
+}
+
+#[cfg(any(test, feature = "producer"))]
+impl VerifiedParentBinding {
+    fn from_validated_page(page: &ValidatedPage) -> Result<Self, PublicationError> {
+        let n = page.accounts.len();
+        let mut headers = Vec::new();
+        headers.try_reserve_exact(n).map_err(|_| PublicationError::ResourceLimit {
+            resource: "parent_binding_headers_alloc",
+            current: n as u64,
+            limit: page.limits.manifest_keys,
+        })?;
+        for acc in &page.accounts {
+            let mut rec = acc.record;
+            rec.data_offset = 0;
+            headers.push(encode_account_record(&rec));
+        }
+        let epoch_key = EpochKey::from_records(&page.source, &page.limits, &page.coverage);
+        Ok(Self {
+            epoch_key,
+            generation: page.identity.generation,
+            publication_id: page.identity.publication_id,
+            bank_slot: page.bank.slot,
+            bank_id: page.bank.bank_id,
+            bank_last_blockhash: page.bank.last_blockhash,
+            canonical_account_headers: std::sync::Arc::from(headers),
+        })
+    }
+
+    #[must_use]
+    pub const fn epoch_key(&self) -> &EpochKey {
+        &self.epoch_key
+    }
+
+    #[must_use]
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    #[must_use]
+    pub const fn publication_id(&self) -> [u8; 32] {
+        self.publication_id
+    }
+
+    #[must_use]
+    pub const fn bank_slot(&self) -> u64 {
+        self.bank_slot
+    }
+
+    #[must_use]
+    pub const fn bank_id(&self) -> u64 {
+        self.bank_id
+    }
+
+    #[must_use]
+    pub const fn bank_last_blockhash(&self) -> [u8; 32] {
+        self.bank_last_blockhash
+    }
+
+    #[must_use]
+    pub fn key_count(&self) -> usize {
+        self.canonical_account_headers.len()
+    }
+
+    /// Exact metadata byte cost for retaining this parent binding alongside `PublishedHeadState`.
+    #[must_use]
+    pub fn metadata_bytes_charge(&self) -> u64 {
+        (self.canonical_account_headers.len() as u64)
+            .saturating_mul(ACCOUNT_STRIDE as u64)
+            .saturating_add(std::mem::size_of::<Self>() as u64)
+    }
+}
+
 /// Borrowed producer inputs backed by library-verified epoch baseline and per-account
 /// certificates (C2/C3/C4/C5).
 #[cfg(any(test, feature = "producer"))]
@@ -912,6 +1002,9 @@ pub struct SharedPublicationInputs<'a> {
     pub baselines: &'a VerifiedEpochBaselines,
     pub expected_baseline_digest: [u8; 32],
     pub path_proof: Option<&'a PathProof>,
+    /// Verified direct parent publication binding (required for `Descendant`, must be `None` for
+    /// `BootstrapRoot`) (N1-01).
+    pub parent: Option<&'a VerifiedParentBinding>,
     pub published_mono_ns: u64,
     pub publish_ingress_high_seq: u64,
     pub revocation_epoch: u64,
@@ -940,6 +1033,9 @@ pub struct PublicationInputs {
     pub key_counts: Vec<KeyCountRecord>,
     pub baselines: Vec<OwnedBaselineBatch>,
     pub path_proof: Option<PathProof>,
+    /// Verified direct parent publication binding (required for `Descendant`, must be `None` for
+    /// `BootstrapRoot`) (N1-01).
+    pub parent: Option<VerifiedParentBinding>,
     pub published_mono_ns: u64,
     pub publish_ingress_high_seq: u64,
     pub revocation_epoch: u64,
@@ -973,6 +1069,13 @@ impl VerifiedPublication {
     #[must_use]
     pub const fn file_len(&self) -> u64 {
         self.validated.file_len()
+    }
+
+    /// Extracts an unforgeable [`VerifiedParentBinding`] for binding direct `Descendant`
+    /// children to this verified publication's bank and canonical account set (N1-01).
+    #[cfg(any(test, feature = "producer"))]
+    pub fn parent_binding(&self) -> Result<VerifiedParentBinding, PublicationError> {
+        self.validated.parent_binding()
     }
 
     #[cfg(any(test, feature = "producer"))]
@@ -1129,6 +1232,13 @@ impl ValidatedPage {
         self.header.file_len
     }
 
+    /// Extracts an unforgeable [`VerifiedParentBinding`] for binding direct `Descendant`
+    /// children to this validated page's bank and canonical account set (N1-01).
+    #[cfg(any(test, feature = "producer"))]
+    pub fn parent_binding(&self) -> Result<VerifiedParentBinding, PublicationError> {
+        VerifiedParentBinding::from_validated_page(self)
+    }
+
     /// Moves validated fields out without cloning account byte buffers.
     #[allow(clippy::type_complexity)]
     pub(crate) fn into_snapshot_parts(
@@ -1263,6 +1373,14 @@ pub(crate) trait ReaderDecodeBudget {
     /// Refunds the candidate baseline cache reservation strictly AFTER the caller has dropped the
     /// rejected `VerifiedReaderBaselines` allocation.
     fn refund_candidate_cache_after_drop(&mut self);
+
+    /// Atomically reserves additional transient bytes for PathProof decoding BEFORE allocating
+    /// `nodes`, per-node `key_counts`, `delta_accounts`, or raw delta payload buffers (N1-07).
+    fn reserve_path_proof_bytes(&mut self, extra_bytes: usize) -> Result<(), PublicationError>;
+
+    /// Refunds all transient PathProof bytes strictly AFTER every PathProof allocation has been
+    /// dropped (N1-07 / sol-review #1).
+    fn refund_path_proof_after_drop(&mut self);
 }
 
 #[cfg(test)]
@@ -1318,6 +1436,12 @@ impl ReaderDecodeBudget for TestFixedDecodeBudget<'_> {
     fn refund_candidate_cache_after_drop(&mut self) {
         self.reserved_cache = 0;
     }
+
+    fn reserve_path_proof_bytes(&mut self, _extra_bytes: usize) -> Result<(), PublicationError> {
+        Ok(())
+    }
+
+    fn refund_path_proof_after_drop(&mut self) {}
 }
 
 enum DecodeTarget<'a, B: ReaderDecodeBudget> {
@@ -1360,6 +1484,12 @@ impl ReaderDecodeBudget for NoopDecodeBudget {
     }
 
     fn refund_candidate_cache_after_drop(&mut self) {}
+
+    fn reserve_path_proof_bytes(&mut self, _extra_bytes: usize) -> Result<(), PublicationError> {
+        Ok(())
+    }
+
+    fn refund_path_proof_after_drop(&mut self) {}
 }
 
 enum DecodeResult {
@@ -1856,7 +1986,8 @@ impl PublicationCodec {
         let mut total_baseline_raw: u64 = 0;
 
         let mut full_baselines: Vec<OwnedBaselineBatch> = Vec::new();
-        let mut candidate_baselines: Option<VerifiedReaderBaselines> = None;
+        type ColdBaselineSlices<'a> = (Vec<BaselineBatchRecord>, Vec<(&'a [u8], &'a [u8])>);
+        let mut cold_baseline_slices: Option<ColdBaselineSlices<'_>> = None;
 
         match target {
             DecodeTarget::FullPage => {
@@ -1921,27 +2052,27 @@ impl PublicationCodec {
             }
             DecodeTarget::Snapshot { ref mut budget } => {
                 // Borrow any installed warm baseline cache (already accounted under `cache_bytes`);
-                // if absent, run cold validation over borrowed slices and atomically reserve quota
-                // BEFORE allocating a candidate VerifiedReaderBaselines (P1-08).
+                // if absent, run cold validation over borrowed slices here and defer optional
+                // candidate-cache reservation/materialization until AFTER PathProof decode drops
+                // and refunds so an optional cache never starves mandatory PathProof decode (N1-07).
                 // Both warm and cold paths preserve the pre-C6 first-error order (P2-03):
                 // record metadata -> request slice -> request digest/content -> response slice ->
                 // response digest/content -> total baseline length -> coverage / aggregate check.
-                type ColdBaselineSlices<'a> = (Vec<BaselineBatchRecord>, Vec<(&'a [u8], &'a [u8])>);
                 let cold_result: Result<Option<ColdBaselineSlices<'_>>, PublicationError> = budget
                     .with_warm_baseline_cache(|cached_opt| {
                         if let Some(cache) = cached_opt {
                             // C6 warm cache: prove frozen EpochKey, CoverageRecord, and exact byte
                             // equality of every Baseline128_zero_offsets + raw request + raw
-                            // response. Never silently falls back to re-hashing on mismatch.
+                            // response. Never silently accepts a baseline drift; when any item
+                            // differs from the warm cache, validate that item via the canonical
+                            // cold-path SHA check and defer the epoch baseline consistency error
+                            // (`DigestMismatch("baselines")`) to the end-of-loop position where
+                            // the cold path checks `coverage.baseline_digest` (N2-03).
                             let cur_epoch_key = EpochKey::from_records(&source, &limits, &coverage);
                             cur_epoch_key.check_matches(&cache.epoch_key)?;
-                            if coverage != cache.coverage || baseline_count != cache.batches.len() {
-                                return Err(PublicationError::DigestMismatch {
-                                    section: "baselines",
-                                });
-                            }
-                            let mut record_mismatch = false;
-                            for (i, cached_entry) in cache.batches.iter().enumerate() {
+                            let mut cache_mismatch =
+                                coverage != cache.coverage || baseline_count != cache.batches.len();
+                            for i in 0..baseline_count {
                                 let entry_slice =
                                     &base_slice[i * BASELINE_STRIDE..(i + 1) * BASELINE_STRIDE];
                                 let record = decode_baseline_record(entry_slice)?;
@@ -1952,6 +2083,7 @@ impl PublicationCodec {
                                     &mut expected_first_key,
                                 )?;
 
+                                let cached_entry = cache.batches.get(i);
                                 let raw_req = take_canonical_blob_slice(
                                     bytes,
                                     &mut cursor,
@@ -1961,13 +2093,17 @@ impl PublicationCodec {
                                     record.request_len,
                                     "baseline_request",
                                 )?;
-                                if raw_req != cached_entry.raw_request.as_slice()
-                                    || record.request_sha256
-                                        != cached_entry.encoded_zero_offsets[64..96]
-                                {
-                                    return Err(PublicationError::DigestMismatch {
-                                        section: "baseline_request",
-                                    });
+                                let req_matches_cache = cached_entry.is_some_and(|ce| {
+                                    raw_req == ce.raw_request.as_slice()
+                                        && record.request_sha256 == ce.encoded_zero_offsets[64..96]
+                                });
+                                if !req_matches_cache {
+                                    if raw_sha256(raw_req) != record.request_sha256 {
+                                        return Err(PublicationError::DigestMismatch {
+                                            section: "baseline_request",
+                                        });
+                                    }
+                                    cache_mismatch = true;
                                 }
 
                                 let raw_resp = take_canonical_blob_slice(
@@ -1979,13 +2115,18 @@ impl PublicationCodec {
                                     record.response_len,
                                     "baseline_response",
                                 )?;
-                                if raw_resp != cached_entry.raw_response.as_slice()
-                                    || record.response_sha256
-                                        != cached_entry.encoded_zero_offsets[96..128]
-                                {
-                                    return Err(PublicationError::DigestMismatch {
-                                        section: "baseline_response",
-                                    });
+                                let resp_matches_cache = cached_entry.is_some_and(|ce| {
+                                    raw_resp == ce.raw_response.as_slice()
+                                        && record.response_sha256
+                                            == ce.encoded_zero_offsets[96..128]
+                                });
+                                if !resp_matches_cache {
+                                    if raw_sha256(raw_resp) != record.response_sha256 {
+                                        return Err(PublicationError::DigestMismatch {
+                                            section: "baseline_response",
+                                        });
+                                    }
+                                    cache_mismatch = true;
                                 }
 
                                 accumulate_baseline_raw_bytes(
@@ -1997,10 +2138,10 @@ impl PublicationCodec {
                                 let mut zeroed = record;
                                 zeroed.request_offset = 0;
                                 zeroed.response_offset = 0;
-                                if encode_baseline_record(&zeroed)
-                                    != cached_entry.encoded_zero_offsets
-                                {
-                                    record_mismatch = true;
+                                if !cached_entry.is_some_and(|ce| {
+                                    encode_baseline_record(&zeroed) == ce.encoded_zero_offsets
+                                }) {
+                                    cache_mismatch = true;
                                 }
                             }
                             if expected_first_key != header.key_count {
@@ -2008,7 +2149,7 @@ impl PublicationCodec {
                                     reason: "baseline batches do not cover exact manifest key set",
                                 });
                             }
-                            if record_mismatch || total_baseline_raw != cache.total_raw_bytes {
+                            if cache_mismatch || total_baseline_raw != cache.total_raw_bytes {
                                 return Err(PublicationError::DigestMismatch {
                                     section: "baselines",
                                 });
@@ -2106,78 +2247,7 @@ impl PublicationCodec {
                         }
                     });
 
-                if let Some((records, slice_pairs)) = cold_result? {
-                    let estimated_meta = baseline_count
-                        .saturating_mul(std::mem::size_of::<VerifiedReaderBaselineEntry>())
-                        .saturating_add(std::mem::size_of::<VerifiedReaderBaselines>());
-                    let estimated_total = usize::try_from(total_baseline_raw)
-                        .ok()
-                        .and_then(|raw| raw.checked_add(estimated_meta));
-                    if let Some(est) = estimated_total
-                        && budget.try_reserve_candidate_cache(est)?
-                    {
-                        let mut entries = Vec::new();
-                        entries.try_reserve_exact(baseline_count).map_err(|_| {
-                            PublicationError::ResourceLimit {
-                                resource: "reader_baseline_cache_alloc",
-                                current: baseline_count as u64,
-                                limit: key_count as u64,
-                            }
-                        })?;
-                        let mut raw_cap_bytes: usize = 0;
-                        for (zeroed, (raw_req, raw_resp)) in records.iter().zip(slice_pairs) {
-                            let mut req_vec = Vec::new();
-                            req_vec.try_reserve_exact(raw_req.len()).map_err(|_| {
-                                PublicationError::ResourceLimit {
-                                    resource: "reader_baseline_cache_alloc",
-                                    current: raw_req.len() as u64,
-                                    limit: limits.baseline_raw_bytes,
-                                }
-                            })?;
-                            req_vec.extend_from_slice(raw_req);
-
-                            let mut resp_vec = Vec::new();
-                            resp_vec.try_reserve_exact(raw_resp.len()).map_err(|_| {
-                                PublicationError::ResourceLimit {
-                                    resource: "reader_baseline_cache_alloc",
-                                    current: raw_resp.len() as u64,
-                                    limit: limits.baseline_raw_bytes,
-                                }
-                            })?;
-                            resp_vec.extend_from_slice(raw_resp);
-
-                            raw_cap_bytes = raw_cap_bytes
-                                .saturating_add(req_vec.capacity())
-                                .saturating_add(resp_vec.capacity());
-                            entries.push(VerifiedReaderBaselineEntry {
-                                encoded_zero_offsets: encode_baseline_record(zeroed),
-                                raw_request: req_vec,
-                                raw_response: resp_vec,
-                            });
-                        }
-                        let meta_cap = entries
-                            .capacity()
-                            .saturating_mul(std::mem::size_of::<VerifiedReaderBaselineEntry>())
-                            .saturating_add(std::mem::size_of::<VerifiedReaderBaselines>());
-                        let capacity_bytes = raw_cap_bytes.saturating_add(meta_cap);
-                        if capacity_bytes > est
-                            && !budget.try_grow_candidate_cache(capacity_bytes)?
-                        {
-                            // Free heap allocations strictly BEFORE refunding reservation.
-                            drop(entries);
-                            budget.refund_candidate_cache_after_drop();
-                        } else {
-                            let epoch_key = EpochKey::from_records(&source, &limits, &coverage);
-                            candidate_baselines = Some(VerifiedReaderBaselines {
-                                epoch_key,
-                                coverage,
-                                total_raw_bytes: total_baseline_raw,
-                                batches: entries,
-                                capacity_bytes,
-                            });
-                        }
-                    }
-                }
+                cold_baseline_slices = cold_result?;
             }
         }
 
@@ -2217,14 +2287,40 @@ impl PublicationCodec {
                     header.normalization_path_len,
                     "normalization_path",
                 )?;
-                let decoded_path = decode_and_validate_path_proof(
-                    path_raw,
-                    header.normalization_node_count,
-                    &manifest,
-                    &limits,
-                    &bank,
-                    &completion,
-                )?;
+                let decoded_path = match target {
+                    DecodeTarget::FullPage => Some(decode_and_validate_path_proof(
+                        path_raw,
+                        header.normalization_node_count,
+                        &manifest,
+                        &limits,
+                        &bank,
+                        &completion,
+                    )?),
+                    DecodeTarget::Snapshot { ref mut budget } => {
+                        let res = decode_and_validate_path_proof_budgeted(
+                            path_raw,
+                            header.normalization_node_count,
+                            &manifest,
+                            &limits,
+                            &bank,
+                            &completion,
+                            Some(*budget),
+                        );
+                        // Drop materialized PathProof allocations strictly BEFORE refunding
+                        // transient path-proof quota (N1-07 / sol-review #1).
+                        match res {
+                            Ok(decoded) => {
+                                drop(decoded);
+                                budget.refund_path_proof_after_drop();
+                                None
+                            }
+                            Err(err) => {
+                                budget.refund_path_proof_after_drop();
+                                return Err(err);
+                            }
+                        }
+                    }
+                };
 
                 let calc_path_digest = domain_hash("path", path_raw);
                 if completion.normalization_path_digest != calc_path_digest {
@@ -2238,7 +2334,7 @@ impl PublicationCodec {
                 if completion.baseline_root_digest != calc_baseline_root {
                     return Err(PublicationError::DigestMismatch { section: "baseline_root" });
                 }
-                Some(decoded_path)
+                decoded_path
             }
             CompletionKind::Descendant => {
                 if header.normalization_path_offset != 0
@@ -2343,21 +2439,99 @@ impl PublicationCodec {
                 path_proof,
                 clock,
             })),
-            DecodeTarget::Snapshot { .. } => Ok(DecodeResult::Snapshot {
-                parts: VerifiedSnapshotParts {
-                    identity,
-                    publication,
-                    source,
-                    coverage,
-                    bank,
-                    completion,
-                    clock,
-                    file_len: header.file_len,
-                    manifest,
-                    accounts,
-                },
-                candidate_baselines,
-            }),
+            DecodeTarget::Snapshot { budget } => {
+                // Materialize optional cold-miss candidate baseline cache strictly AFTER PathProof
+                // allocations have been dropped and refunded and all page checks have succeeded
+                // (P1-08 / N1-07).
+                let mut candidate_baselines: Option<VerifiedReaderBaselines> = None;
+                if let Some((records, slice_pairs)) = cold_baseline_slices {
+                    let estimated_meta = baseline_count
+                        .saturating_mul(std::mem::size_of::<VerifiedReaderBaselineEntry>())
+                        .saturating_add(std::mem::size_of::<VerifiedReaderBaselines>());
+                    let estimated_total = usize::try_from(total_baseline_raw)
+                        .ok()
+                        .and_then(|raw| raw.checked_add(estimated_meta));
+                    if let Some(est) = estimated_total
+                        && budget.try_reserve_candidate_cache(est)?
+                    {
+                        let mut entries = Vec::new();
+                        entries.try_reserve_exact(baseline_count).map_err(|_| {
+                            PublicationError::ResourceLimit {
+                                resource: "reader_baseline_cache_alloc",
+                                current: baseline_count as u64,
+                                limit: key_count as u64,
+                            }
+                        })?;
+                        let mut raw_cap_bytes: usize = 0;
+                        for (zeroed, (raw_req, raw_resp)) in records.iter().zip(slice_pairs) {
+                            let mut req_vec = Vec::new();
+                            req_vec.try_reserve_exact(raw_req.len()).map_err(|_| {
+                                PublicationError::ResourceLimit {
+                                    resource: "reader_baseline_cache_alloc",
+                                    current: raw_req.len() as u64,
+                                    limit: limits.baseline_raw_bytes,
+                                }
+                            })?;
+                            req_vec.extend_from_slice(raw_req);
+
+                            let mut resp_vec = Vec::new();
+                            resp_vec.try_reserve_exact(raw_resp.len()).map_err(|_| {
+                                PublicationError::ResourceLimit {
+                                    resource: "reader_baseline_cache_alloc",
+                                    current: raw_resp.len() as u64,
+                                    limit: limits.baseline_raw_bytes,
+                                }
+                            })?;
+                            resp_vec.extend_from_slice(raw_resp);
+
+                            raw_cap_bytes = raw_cap_bytes
+                                .saturating_add(req_vec.capacity())
+                                .saturating_add(resp_vec.capacity());
+                            entries.push(VerifiedReaderBaselineEntry {
+                                encoded_zero_offsets: encode_baseline_record(zeroed),
+                                raw_request: req_vec,
+                                raw_response: resp_vec,
+                            });
+                        }
+                        let meta_cap = entries
+                            .capacity()
+                            .saturating_mul(std::mem::size_of::<VerifiedReaderBaselineEntry>())
+                            .saturating_add(std::mem::size_of::<VerifiedReaderBaselines>());
+                        let capacity_bytes = raw_cap_bytes.saturating_add(meta_cap);
+                        if capacity_bytes > est
+                            && !budget.try_grow_candidate_cache(capacity_bytes)?
+                        {
+                            // Free heap allocations strictly BEFORE refunding reservation.
+                            drop(entries);
+                            budget.refund_candidate_cache_after_drop();
+                        } else {
+                            let epoch_key = EpochKey::from_records(&source, &limits, &coverage);
+                            candidate_baselines = Some(VerifiedReaderBaselines {
+                                epoch_key,
+                                coverage,
+                                total_raw_bytes: total_baseline_raw,
+                                batches: entries,
+                                capacity_bytes,
+                            });
+                        }
+                    }
+                }
+                Ok(DecodeResult::Snapshot {
+                    parts: VerifiedSnapshotParts {
+                        identity,
+                        publication,
+                        source,
+                        coverage,
+                        bank,
+                        completion,
+                        clock,
+                        file_len: header.file_len,
+                        manifest,
+                        accounts,
+                    },
+                    candidate_baselines,
+                })
+            }
         }
     }
 }
@@ -2545,6 +2719,7 @@ struct EncodeCommonParams<'a> {
     manifest: &'a [ManifestEntry],
     key_counts: &'a [KeyCountRecord],
     path_proof: Option<&'a PathProof>,
+    parent: Option<&'a VerifiedParentBinding>,
     published_mono_ns: u64,
     publish_ingress_high_seq: u64,
     revocation_epoch: u64,
@@ -2747,6 +2922,7 @@ fn encode_from_owned_inputs(
         manifest: &evidence.manifest,
         key_counts: &evidence.key_counts,
         path_proof: evidence.path_proof.as_ref(),
+        parent: evidence.parent.as_ref(),
         published_mono_ns: evidence.published_mono_ns,
         publish_ingress_high_seq: evidence.publish_ingress_high_seq,
         revocation_epoch: evidence.revocation_epoch,
@@ -3003,6 +3179,7 @@ fn encode_from_shared_inputs(
         manifest: evidence.manifest,
         key_counts: evidence.key_counts,
         path_proof: evidence.path_proof,
+        parent: evidence.parent,
         published_mono_ns: evidence.published_mono_ns,
         publish_ingress_high_seq: evidence.publish_ingress_high_seq,
         revocation_epoch: evidence.revocation_epoch,
@@ -3174,40 +3351,121 @@ fn encode_append_and_prove<'a>(
         }
     }
 
-    // Minimal unchanged-key lineage guard for Descendant (inputs carry no parent account table):
-    // keys with zero admitted callbacks in this bank cannot claim a write from a future slot,
-    // and non-Clock unchanged keys cannot claim a write after bank.parent_slot (Clock is exempted
-    // only at `last_write_slot == bank.slot` to keep synthetic zero-write codec fixtures valid;
-    // in real Solana banks Clock is written every bank and bound via `bound_changed_accounts`).
-    if params.completion.kind == CompletionKind::Descendant {
-        for (i, kc) in params.key_counts.iter().enumerate() {
-            if kc.admitted == 0 {
-                let (rec, _) = accounts.record_and_data(i);
-                match rec.source_kind {
-                    AccountSourceKind::CommittedStore => {
-                        let invalid_slot = if rec.key == CLOCK_SYSVAR_KEY {
-                            rec.last_write_slot > params.bank.slot
-                        } else {
-                            rec.last_write_slot > params.bank.parent_slot
-                                || rec.last_write_slot >= params.bank.slot
-                        };
-                        if invalid_slot {
+    // N1-01: bind Descendant unchanged accounts strictly to the direct parent publication's
+    // verified account certificates, and narrow the synthetic zero-write Clock exemption to
+    // `last_write_slot == bank.slot && last_write_bank_id == bank.bank_id`.
+    match params.completion.kind {
+        CompletionKind::BootstrapRoot => {
+            if params.parent.is_some() {
+                return Err(PublicationError::InvalidCompletionRecord {
+                    reason: "BootstrapRoot must not supply parent publication binding",
+                });
+            }
+        }
+        CompletionKind::Descendant => {
+            let Some(parent) = params.parent else {
+                return Err(PublicationError::InvalidCompletionRecord {
+                    reason: "Descendant requires verified parent publication binding",
+                });
+            };
+            let expected_epoch_key = EpochKey {
+                schema_id: schema_id(),
+                source_digest: domain_hash("source", &encode_source(params.source)),
+                coverage_epoch: params.coverage_epoch,
+                manifest_digest,
+                limits_digest: hash_limits(params.limits),
+                activation_slot_exclusive: params.activation_slot_exclusive,
+                activation_seq: params.activation_seq,
+                registration_request_id: params.registration_request_id,
+                anchor_slot: params.anchor_slot,
+                anchor_bank_id: params.anchor_bank_id,
+                anchor_last_blockhash: params.anchor_last_blockhash,
+            };
+            parent.epoch_key.check_matches(&expected_epoch_key)?;
+            let expected_gen = parent
+                .generation
+                .checked_add(1)
+                .ok_or(PublicationError::ArithmeticOverflow { context: "parent_generation" })?;
+            if params.generation != expected_gen {
+                return Err(PublicationError::GenerationMismatch {
+                    expected: expected_gen,
+                    actual: params.generation,
+                });
+            }
+            if parent.publication_id != params.completion.parent_publication_id {
+                return Err(PublicationError::PublicationIdMismatch);
+            }
+            if parent.bank_slot != params.bank.parent_slot
+                || parent.bank_id != params.bank.parent_bank_id
+                || parent.bank_last_blockhash != params.bank.parent_last_blockhash
+            {
+                return Err(PublicationError::InvalidBankRecord {
+                    reason: "Descendant parent bank identity does not match verified parent publication",
+                });
+            }
+            if parent.canonical_account_headers.len() != n {
+                return Err(PublicationError::InvalidLength {
+                    section: "parent_accounts",
+                    expected: n as u64,
+                    actual: parent.canonical_account_headers.len() as u64,
+                });
+            }
+
+            for (i, kc) in params.key_counts.iter().enumerate() {
+                if kc.admitted == 0 {
+                    let (rec, _) = accounts.record_and_data(i);
+                    if rec.key == CLOCK_SYSVAR_KEY {
+                        // In real Solana banks Clock is written every bank and bound via
+                        // `bound_changed_accounts`. Narrow the synthetic zero-write exemption to
+                        // exactly `CommittedStore` at `last_write_slot == bank.slot` and
+                        // `last_write_bank_id == bank.bank_id` (N1-01).
+                        if rec.source_kind != AccountSourceKind::CommittedStore
+                            || rec.last_write_slot != params.bank.slot
+                            || rec.last_write_bank_id != params.bank.bank_id
+                        {
                             return Err(PublicationError::InvalidAccountRecord {
                                 key: rec.key,
-                                reason: "unchanged Descendant account has last_write_slot after parent_slot",
+                                reason: "unchanged Clock account in Descendant must have last_write_slot == bank.slot and last_write_bank_id == bank.bank_id",
                             });
                         }
-                    }
-                    AccountSourceKind::FinalizedRpc => {
-                        if rec.baseline_observed_slot > params.anchor_slot {
+                    } else {
+                        // Unchanged non-Clock key must match the direct parent publication's
+                        // canonical Account256 header byte-for-byte (which includes data_len,
+                        // data_sha256, covered_observed_seq, and all provenance/metadata fields).
+                        if planned_account_headers[i] != parent.canonical_account_headers[i] {
                             return Err(PublicationError::InvalidAccountRecord {
                                 key: rec.key,
-                                reason: "unchanged Descendant FinalizedRpc account observed after anchor_slot",
+                                reason: "unchanged Descendant account does not match direct parent publication",
                             });
+                        }
+                        match rec.source_kind {
+                            AccountSourceKind::CommittedStore => {
+                                if rec.last_write_slot > params.bank.parent_slot
+                                    || rec.last_write_slot >= params.bank.slot
+                                {
+                                    return Err(PublicationError::InvalidAccountRecord {
+                                        key: rec.key,
+                                        reason: "unchanged Descendant account has last_write_slot after parent_slot",
+                                    });
+                                }
+                            }
+                            AccountSourceKind::FinalizedRpc => {
+                                if rec.baseline_observed_slot > params.anchor_slot {
+                                    return Err(PublicationError::InvalidAccountRecord {
+                                        key: rec.key,
+                                        reason: "unchanged Descendant FinalizedRpc account observed after anchor_slot",
+                                    });
+                                }
+                            }
                         }
                     }
                 }
             }
+        }
+        CompletionKind::DeltaProof => {
+            return Err(PublicationError::InvalidCompletionRecord {
+                reason: "DeltaProof cannot be published standalone",
+            });
         }
     }
 
@@ -5316,7 +5574,12 @@ fn decode_key_counts_table(
     bytes: &[u8],
     manifest: &[ManifestEntry],
 ) -> Result<Vec<KeyCountRecord>, PublicationError> {
-    let mut out = Vec::with_capacity(manifest.len());
+    let mut out = Vec::new();
+    out.try_reserve_exact(manifest.len()).map_err(|_| PublicationError::ResourceLimit {
+        resource: "key_counts_alloc",
+        current: manifest.len() as u64,
+        limit: manifest.len() as u64,
+    })?;
     for (i, man) in manifest.iter().enumerate() {
         let kc = decode_key_count_record(&bytes[i * KEY_COUNT_STRIDE..(i + 1) * KEY_COUNT_STRIDE])?;
         if kc.key != man.key {
@@ -5625,6 +5888,26 @@ fn decode_and_validate_path_proof(
     top_bank: &BankRecord,
     top_completion: &CompletionRecord,
 ) -> Result<PathProof, PublicationError> {
+    decode_and_validate_path_proof_budgeted::<NoopDecodeBudget>(
+        raw,
+        expected_node_count,
+        manifest,
+        limits,
+        top_bank,
+        top_completion,
+        None,
+    )
+}
+
+fn decode_and_validate_path_proof_budgeted<B: ReaderDecodeBudget>(
+    raw: &[u8],
+    expected_node_count: u32,
+    manifest: &[ManifestEntry],
+    limits: &Limits,
+    top_bank: &BankRecord,
+    top_completion: &CompletionRecord,
+    mut budget: Option<&mut B>,
+) -> Result<PathProof, PublicationError> {
     if raw.len() < 8 {
         return Err(PublicationError::InvalidPathProof {
             reason: "path proof shorter than 8 bytes",
@@ -5661,6 +5944,13 @@ fn decode_and_validate_path_proof(
     }
 
     let node_count = u64_to_usize(node_count_u64, "path_proof_node_count")?;
+    let nodes_est_bytes = node_count
+        .checked_mul(std::mem::size_of::<PathProofNode>())
+        .ok_or(PublicationError::ArithmeticOverflow { context: "path_proof_nodes_bytes" })?;
+    if let Some(b) = budget.as_deref_mut() {
+        b.reserve_path_proof_bytes(nodes_est_bytes)?;
+    }
+
     let mut pos: usize = 8;
     let mut nodes = Vec::new();
     nodes.try_reserve_exact(node_count).map_err(|_| PublicationError::ResourceLimit {
@@ -5668,10 +5958,19 @@ fn decode_and_validate_path_proof(
         current: node_count_u64,
         limit: max_possible_nodes as u64,
     })?;
+    if nodes.capacity() > node_count
+        && let Some(b) = budget.as_deref_mut()
+    {
+        let extra = (nodes.capacity() - node_count)
+            .checked_mul(std::mem::size_of::<PathProofNode>())
+            .ok_or(PublicationError::ArithmeticOverflow { context: "path_proof_nodes_bytes" })?;
+        b.reserve_path_proof_bytes(extra)?;
+    }
 
     for ni in 0..node_count {
         let node_bytes = read_framed_slice(raw, &mut pos, "path_proof_node")?;
-        let node = decode_path_proof_node(node_bytes, manifest, limits)?;
+        let node =
+            decode_path_proof_node_budgeted(node_bytes, manifest, limits, budget.as_deref_mut())?;
 
         if ni > 0 {
             let prev: &PathProofNode = &nodes[ni - 1];
@@ -5712,10 +6011,11 @@ fn decode_and_validate_path_proof(
     Ok(PathProof { nodes })
 }
 
-fn decode_path_proof_node(
+fn decode_path_proof_node_budgeted<B: ReaderDecodeBudget>(
     bytes: &[u8],
     manifest: &[ManifestEntry],
     limits: &Limits,
+    mut budget: Option<&mut B>,
 ) -> Result<PathProofNode, PublicationError> {
     let min_fixed = BANK_RECORD_LEN + COMPLETION_RECORD_LEN + 8;
     if bytes.len() < min_fixed {
@@ -5748,7 +6048,22 @@ fn decode_path_proof_node(
             reason: "path proof node key_counts truncated",
         });
     }
+    let kc_alloc_bytes = manifest
+        .len()
+        .checked_mul(std::mem::size_of::<KeyCountRecord>())
+        .ok_or(PublicationError::ArithmeticOverflow { context: "path_node_kc_bytes" })?;
+    if let Some(b) = budget.as_deref_mut() {
+        b.reserve_path_proof_bytes(kc_alloc_bytes)?;
+    }
     let key_counts = decode_key_counts_table(&bytes[pos..kc_end], manifest)?;
+    if key_counts.capacity() > manifest.len()
+        && let Some(b) = budget.as_deref_mut()
+    {
+        let extra = (key_counts.capacity() - manifest.len())
+            .checked_mul(std::mem::size_of::<KeyCountRecord>())
+            .ok_or(PublicationError::ArithmeticOverflow { context: "path_node_kc_bytes" })?;
+        b.reserve_path_proof_bytes(extra)?;
+    }
     pos = kc_end;
 
     validate_completion_counts(&completion, &key_counts, limits)?;
@@ -5790,12 +6105,26 @@ fn decode_path_proof_node(
         });
     }
     let k = u64_to_usize(k_u64, "path_node_delta_count")?;
+    let delta_vec_bytes = k
+        .checked_mul(std::mem::size_of::<OwnedAccountRecord>())
+        .ok_or(PublicationError::ArithmeticOverflow { context: "path_node_deltas_bytes" })?;
+    if let Some(b) = budget.as_deref_mut() {
+        b.reserve_path_proof_bytes(delta_vec_bytes)?;
+    }
     let mut delta_accounts: Vec<OwnedAccountRecord> = Vec::new();
     delta_accounts.try_reserve_exact(k).map_err(|_| PublicationError::ResourceLimit {
         resource: "path_proof_deltas_alloc",
         current: k_u64,
         limit: max_possible_deltas as u64,
     })?;
+    if delta_accounts.capacity() > k
+        && let Some(b) = budget.as_deref_mut()
+    {
+        let extra = (delta_accounts.capacity() - k)
+            .checked_mul(std::mem::size_of::<OwnedAccountRecord>())
+            .ok_or(PublicationError::ArithmeticOverflow { context: "path_node_deltas_bytes" })?;
+        b.reserve_path_proof_bytes(extra)?;
+    }
 
     for di in 0..k {
         let canon = read_framed_slice(bytes, &mut pos, "path_node_delta_account")?;
@@ -5844,7 +6173,27 @@ fn decode_path_proof_node(
                 actual: rec.data_len,
             });
         }
-        delta_accounts.push(OwnedAccountRecord { record: rec, data: raw_data.to_vec() });
+        let data_vec = if raw_data.is_empty() {
+            Vec::new()
+        } else {
+            if let Some(b) = budget.as_deref_mut() {
+                b.reserve_path_proof_bytes(raw_data.len())?;
+            }
+            let mut v = Vec::new();
+            v.try_reserve_exact(raw_data.len()).map_err(|_| PublicationError::ResourceLimit {
+                resource: "path_proof_delta_data_alloc",
+                current: raw_data.len() as u64,
+                limit: limits.account_data_bytes,
+            })?;
+            v.extend_from_slice(raw_data);
+            if v.capacity() > raw_data.len()
+                && let Some(b) = budget.as_deref_mut()
+            {
+                b.reserve_path_proof_bytes(v.capacity() - raw_data.len())?;
+            }
+            v
+        };
+        delta_accounts.push(OwnedAccountRecord { record: rec, data: data_vec });
     }
 
     if pos != bytes.len() {
@@ -6259,6 +6608,7 @@ mod tests {
                 raw_response: resp,
             }],
             path_proof: Some(PathProof { nodes: Vec::new() }),
+            parent: None,
             published_mono_ns: 1_014_002,
             publish_ingress_high_seq: 1014,
             revocation_epoch: 1,
@@ -6333,11 +6683,13 @@ mod tests {
             key_counts: decoded_boot.key_counts().to_vec(),
             baselines: decoded_boot.baselines().to_vec(),
             path_proof: Some(boot_path),
+            parent: None,
             published_mono_ns: decoded_boot.publication().published_mono_ns,
             publish_ingress_high_seq: decoded_boot.publication().publish_ingress_high_seq,
             revocation_epoch: decoded_boot.publication().revocation_epoch,
         })
         .expect("verify G8 bootstrap publication");
+        let boot_parent_binding = boot_vp.parent_binding().expect("G8 bootstrap parent binding");
         let boot_prep = PublicationWriter::verify_and_prepare(boot_vp).expect("prepare bootstrap");
         assert_eq!(boot_prep.as_bytes(), boot_fixture.as_slice());
 
@@ -6394,6 +6746,7 @@ mod tests {
             key_counts: decoded_desc.key_counts().to_vec(),
             baselines: decoded_desc.baselines().to_vec(),
             path_proof: None,
+            parent: Some(boot_parent_binding),
             published_mono_ns: decoded_desc.publication().published_mono_ns,
             publish_ingress_high_seq: decoded_desc.publication().publish_ingress_high_seq,
             revocation_epoch: decoded_desc.publication().revocation_epoch,
@@ -6904,6 +7257,106 @@ mod tests {
         let events_digest = compute_account_events_digest(&events).expect("events digest");
         let tx_empty = hash_transactions(&[]).expect("tx empty");
         let ent_empty = hash_entries(&[]).expect("ent empty");
+
+        // Build a verified parent BootstrapRoot at generation 1, slot 100 so that every unchanged
+        // account in the Descendant inherits from a real verified direct parent publication (N1-01).
+        let parent_slot = 100u64;
+        let parent_bank = make_bank(parent_slot);
+        let mut parent_accounts = Vec::with_capacity(num_keys);
+        let mut parent_key_counts = Vec::with_capacity(num_keys);
+        let mut parent_deltas = Vec::new();
+        let mut parent_events = Vec::new();
+        for (i, entry) in manifest.iter().enumerate() {
+            if entry.key == CLOCK_SYSVAR_KEY {
+                let mut parent_clock = make_clock_acc(parent_slot);
+                let seq = 1002u64;
+                parent_clock.record.covered_observed_seq = seq;
+                parent_key_counts.push(KeyCountRecord {
+                    key: entry.key,
+                    admitted: 1,
+                    retained: 1,
+                    last_ingress_seq: seq,
+                    selected_write_version: parent_clock.record.write_version,
+                });
+                parent_deltas.push(parent_clock.clone());
+                parent_events.push((seq, 1_002_000, parent_clock.clone()));
+                parent_accounts.push(parent_clock);
+            } else {
+                let mut p_acc = accounts[i].clone();
+                if key_counts[i].admitted > 0 {
+                    p_acc.record.last_write_slot = 99;
+                    p_acc.record.last_write_bank_id = 99;
+                    p_acc.record.covered_observed_seq = 500 + i as u64;
+                }
+                parent_key_counts.push(KeyCountRecord {
+                    key: entry.key,
+                    admitted: 0,
+                    retained: 0,
+                    last_ingress_seq: 0,
+                    selected_write_version: 0,
+                });
+                parent_accounts.push(p_acc);
+            }
+        }
+        let parent_events_digest =
+            compute_account_events_digest(&parent_events).expect("parent events digest");
+        let parent_facts = CompletionFacts {
+            kind: CompletionKind::BootstrapRoot,
+            account_fence_seq: 1003,
+            signed_callbacks: 0,
+            null_callbacks: parent_events.len() as u64,
+            expected_transactions: 0,
+            observed_transactions: 0,
+            expected_entries: 0,
+            observed_entries: 0,
+            first_account_seq: 1002,
+            last_account_seq: 1002,
+            duplicate_account_callbacks: 0,
+            parent_publication_id: [0u8; 32],
+            account_events_digest: parent_events_digest,
+            transactions_digest: tx_empty,
+            entries_digest: ent_empty,
+            first_account_mono_ns: 1_002_000,
+            last_account_mono_ns: 1_002_000,
+            seal_mono_ns: parent_bank.processed_mono_ns + 1,
+        };
+        let parent_vc = VerifiedCompletion::verify(
+            &parent_facts,
+            &parent_bank,
+            &manifest,
+            &parent_key_counts,
+            &parent_deltas,
+            &limits,
+        )
+        .expect("verify parent bootstrap completion");
+        let parent_vp = VerifiedPublication::verify(PublicationInputs {
+            generation: 1,
+            source,
+            coverage_epoch: 1,
+            activation_slot_exclusive: 97,
+            activation_seq: 1,
+            registration_request_id: 1,
+            coverage_flags: COVERAGE_FLAG_FULL_MANIFEST_PRE_DROP,
+            anchor_slot: 100,
+            anchor_bank_id: 100,
+            anchor_last_blockhash: [0x64u8; 32],
+            limits,
+            bank: parent_bank,
+            completion: parent_vc,
+            manifest: manifest.clone(),
+            accounts: parent_accounts,
+            key_counts: parent_key_counts,
+            baselines: baselines.clone(),
+            path_proof: Some(PathProof { nodes: Vec::new() }),
+            parent: None,
+            published_mono_ns: parent_bank.processed_mono_ns + 2,
+            publish_ingress_high_seq: 1004,
+            revocation_epoch: 1,
+        })
+        .expect("verify parent bootstrap publication");
+        let parent_binding = parent_vp.parent_binding().expect("extract parent binding");
+        let parent_pub_id = parent_binding.publication_id();
+
         let admitted = events.len() as u64;
         let (first_seq, last_seq, first_mono, last_mono) = if admitted == 0 {
             (0, 0, 0, 0)
@@ -6927,7 +7380,7 @@ mod tests {
             first_account_seq: first_seq,
             last_account_seq: last_seq,
             duplicate_account_callbacks: 0,
-            parent_publication_id: [0x99; 32],
+            parent_publication_id: parent_pub_id,
             account_events_digest: events_digest,
             transactions_digest: tx_empty,
             entries_digest: ent_empty,
@@ -6964,6 +7417,7 @@ mod tests {
             key_counts,
             baselines,
             path_proof: None,
+            parent: Some(parent_binding),
             published_mono_ns: bank.processed_mono_ns + 2,
             publish_ingress_high_seq: 5000,
             revocation_epoch: 1,
@@ -7048,6 +7502,7 @@ mod tests {
             baselines: &frozen_bl,
             expected_baseline_digest: frozen_bl.baseline_digest(),
             path_proof: inputs.path_proof.as_ref(),
+            parent: inputs.parent.as_ref(),
             published_mono_ns: inputs.published_mono_ns,
             publish_ingress_high_seq: inputs.publish_ingress_high_seq,
             revocation_epoch: inputs.revocation_epoch,
@@ -7094,6 +7549,7 @@ mod tests {
             baselines: &frozen_bl,
             expected_baseline_digest: frozen_bl.baseline_digest(),
             path_proof: inputs.path_proof.as_ref(),
+            parent: inputs.parent.as_ref(),
             published_mono_ns: inputs.published_mono_ns,
             publish_ingress_high_seq: inputs.publish_ingress_high_seq,
             revocation_epoch: inputs.revocation_epoch,
@@ -7158,7 +7614,7 @@ mod tests {
             first_account_seq: first_seq,
             last_account_seq: last_seq,
             duplicate_account_callbacks: 0,
-            parent_publication_id: [0x77; 32],
+            parent_publication_id: inputs.parent.as_ref().expect("parent").publication_id(),
             account_events_digest: compute_account_events_digest(&events).expect("events"),
             transactions_digest: hash_transactions(&[]).expect("tx"),
             entries_digest: hash_entries(&[]).expect("ent"),
@@ -7303,6 +7759,7 @@ mod tests {
             baselines: &base_bl,
             expected_baseline_digest: base_bl.baseline_digest(),
             path_proof: None,
+            parent: inputs.parent.as_ref(),
             published_mono_ns: inputs.published_mono_ns,
             publish_ingress_high_seq: inputs.publish_ingress_high_seq,
             revocation_epoch: inputs.revocation_epoch,
@@ -7360,6 +7817,7 @@ mod tests {
             baselines: &base_bl,
             expected_baseline_digest: base_bl.baseline_digest(),
             path_proof: None,
+            parent: inputs.parent.as_ref(),
             published_mono_ns: inputs.published_mono_ns,
             publish_ingress_high_seq: inputs.publish_ingress_high_seq,
             revocation_epoch: inputs.revocation_epoch,
@@ -7482,7 +7940,7 @@ mod tests {
             first_account_seq: events.first().expect("first").0,
             last_account_seq: events.last().expect("last").0,
             duplicate_account_callbacks: 0,
-            parent_publication_id: [0x77; 32],
+            parent_publication_id: inputs.parent.as_ref().expect("parent").publication_id(),
             account_events_digest: compute_account_events_digest(&events).expect("events"),
             transactions_digest: hash_transactions(&[]).expect("tx"),
             entries_digest: hash_entries(&[]).expect("ent"),
@@ -7550,6 +8008,7 @@ mod tests {
                 baselines: bl,
                 expected_baseline_digest: expected_bl_digest,
                 path_proof: None,
+                parent: inputs.parent.as_ref(),
                 published_mono_ns: inputs.published_mono_ns,
                 publish_ingress_high_seq: inputs.publish_ingress_high_seq,
                 revocation_epoch: inputs.revocation_epoch,
@@ -7679,6 +8138,7 @@ mod tests {
                     baselines: &frozen_bl,
                     expected_baseline_digest: frozen_bl.baseline_digest(),
                     path_proof: None,
+                    parent: inputs.parent.as_ref(),
                     published_mono_ns: inputs.published_mono_ns,
                     publish_ingress_high_seq: inputs.publish_ingress_high_seq,
                     revocation_epoch: inputs.revocation_epoch,
@@ -7748,5 +8208,279 @@ mod tests {
             Err(PublicationError::GenerationMismatch { .. })
                 | Err(PublicationError::DigestMismatch { section: "publication_id" })
         ));
+    }
+
+    #[test]
+    fn rev_rw3_unchanged_parent_binding_rejects_payload_and_metadata_swap() {
+        // Unchanged CommittedStore key keeps old slot/seq/write_version, but payload or metadata
+        // is replaced (freshly certified with matching data_sha256). Both verify_shared and owned
+        // verify must reject with InvalidAccountRecord.
+        let inputs = build_synthetic_descendant_inputs(16, 2, 2, 0);
+        let unch_idx = inputs
+            .key_counts
+            .iter()
+            .enumerate()
+            .position(|(i, kc)| {
+                kc.admitted == 0
+                    && inputs.manifest[i].key != CLOCK_SYSVAR_KEY
+                    && inputs.accounts[i].record.source_kind == AccountSourceKind::CommittedStore
+                    && !inputs.accounts[i].data.is_empty()
+            })
+            .expect("unchanged CommittedStore key with non-empty data");
+        let unch_key = inputs.manifest[unch_idx].key;
+
+        let mut swapped_payload = inputs.clone();
+        swapped_payload.accounts[unch_idx].data[0] ^= 0xa5;
+        swapped_payload.accounts[unch_idx].record.data_sha256 =
+            raw_sha256(&swapped_payload.accounts[unch_idx].data);
+
+        let err_shared = run_verify_shared_for(&swapped_payload)
+            .expect_err("verify_shared must reject unchanged key with replaced payload");
+        assert!(
+            matches!(err_shared, PublicationError::InvalidAccountRecord { key, .. } if key == unch_key),
+            "expected InvalidAccountRecord for unchanged payload swap in verify_shared, got {err_shared:?}"
+        );
+        let err_owned = VerifiedPublication::verify(swapped_payload)
+            .expect_err("owned verify must reject unchanged key with replaced payload");
+        assert!(
+            matches!(err_owned, PublicationError::InvalidAccountRecord { key, .. } if key == unch_key),
+            "expected InvalidAccountRecord for unchanged payload swap in owned verify, got {err_owned:?}"
+        );
+
+        let mut swapped_meta = inputs.clone();
+        swapped_meta.accounts[unch_idx].record.lamports += 1;
+        assert!(matches!(
+            run_verify_shared_for(&swapped_meta),
+            Err(PublicationError::InvalidAccountRecord { key, .. }) if key == unch_key
+        ));
+        assert!(matches!(
+            VerifiedPublication::verify(swapped_meta),
+            Err(PublicationError::InvalidAccountRecord { key, .. }) if key == unch_key
+        ));
+
+        let mut swapped_seq = inputs;
+        swapped_seq.accounts[unch_idx].record.covered_observed_seq += 1;
+        assert!(matches!(
+            run_verify_shared_for(&swapped_seq),
+            Err(PublicationError::InvalidAccountRecord { key, .. }) if key == unch_key
+        ));
+        assert!(matches!(
+            VerifiedPublication::verify(swapped_seq),
+            Err(PublicationError::InvalidAccountRecord { key, .. }) if key == unch_key
+        ));
+    }
+
+    #[test]
+    fn rev_rw3_unchanged_parent_binding_rejects_wrong_parent_bank_and_missing_parent() {
+        let inputs = build_synthetic_descendant_inputs(16, 2, 2, 0);
+
+        // Missing parent binding on Descendant.
+        let mut missing_parent = inputs.clone();
+        missing_parent.parent = None;
+        assert!(matches!(
+            run_verify_shared_for(&missing_parent),
+            Err(PublicationError::InvalidCompletionRecord { .. })
+        ));
+        assert!(matches!(
+            VerifiedPublication::verify(missing_parent),
+            Err(PublicationError::InvalidCompletionRecord { .. })
+        ));
+
+        // Wrong parent bank: parent binding is bank 100, child claims bank 102 with parent 101.
+        let mut wrong_parent_bank = inputs;
+        let mut bank_102 = make_bank(102);
+        bank_102.parent_slot = 101;
+        bank_102.parent_bank_id = 101;
+        bank_102.parent_last_blockhash = [101u8; 32];
+        wrong_parent_bank.bank = bank_102;
+        let mut delta_102 = Vec::new();
+        let mut events_102 = Vec::new();
+        for (i, kc) in wrong_parent_bank.key_counts.iter_mut().enumerate() {
+            if kc.admitted > 0 {
+                if wrong_parent_bank.manifest[i].key == CLOCK_SYSVAR_KEY {
+                    let mut c = make_clock_acc(102);
+                    c.record.covered_observed_seq = kc.last_ingress_seq;
+                    wrong_parent_bank.accounts[i] = c;
+                } else {
+                    wrong_parent_bank.accounts[i].record.last_write_slot = 102;
+                    wrong_parent_bank.accounts[i].record.last_write_bank_id = 102;
+                }
+                kc.selected_write_version = wrong_parent_bank.accounts[i].record.write_version;
+                delta_102.push(wrong_parent_bank.accounts[i].clone());
+                events_102.push((
+                    kc.last_ingress_seq,
+                    2_000_000 + i as u64,
+                    wrong_parent_bank.accounts[i].clone(),
+                ));
+            }
+        }
+        events_102.sort_by_key(|e| e.0);
+        let facts_102 = CompletionFacts {
+            kind: CompletionKind::Descendant,
+            account_fence_seq: events_102.last().expect("last").0 + 10,
+            signed_callbacks: 0,
+            null_callbacks: events_102.len() as u64,
+            expected_transactions: 0,
+            observed_transactions: 0,
+            expected_entries: 0,
+            observed_entries: 0,
+            first_account_seq: events_102.first().expect("first").0,
+            last_account_seq: events_102.last().expect("last").0,
+            duplicate_account_callbacks: 0,
+            parent_publication_id: wrong_parent_bank
+                .parent
+                .as_ref()
+                .expect("parent")
+                .publication_id(),
+            account_events_digest: compute_account_events_digest(&events_102).expect("events"),
+            transactions_digest: hash_transactions(&[]).expect("tx"),
+            entries_digest: hash_entries(&[]).expect("ent"),
+            first_account_mono_ns: events_102.first().expect("first").1,
+            last_account_mono_ns: events_102.last().expect("last").1,
+            seal_mono_ns: bank_102.processed_mono_ns + 1,
+        };
+        wrong_parent_bank.completion = VerifiedCompletion::verify(
+            &facts_102,
+            &wrong_parent_bank.bank,
+            &wrong_parent_bank.manifest,
+            &wrong_parent_bank.key_counts,
+            &delta_102,
+            &wrong_parent_bank.limits,
+        )
+        .expect("verify completion for wrong parent bank test");
+        assert!(matches!(
+            run_verify_shared_for(&wrong_parent_bank),
+            Err(PublicationError::InvalidBankRecord { .. })
+        ));
+        assert!(matches!(
+            VerifiedPublication::verify(wrong_parent_bank),
+            Err(PublicationError::InvalidBankRecord { .. })
+        ));
+    }
+
+    #[test]
+    fn rev_rw3_unchanged_parent_binding_rejects_finalized_rpc_baseline_replacement() {
+        let inputs = build_synthetic_descendant_inputs(16, 2, 2, 0);
+        let rpc_abs_idx = inputs
+            .key_counts
+            .iter()
+            .enumerate()
+            .position(|(i, kc)| {
+                kc.admitted == 0
+                    && inputs.accounts[i].record.source_kind == AccountSourceKind::FinalizedRpc
+                    && inputs.accounts[i].record.state == AccountState::Absent
+            })
+            .expect("unchanged Absent FinalizedRpc key");
+        let rpc_abs_key = inputs.manifest[rpc_abs_idx].key;
+        let mut rpc_replaced = inputs;
+        let fake_rpc_data = vec![0x7c; 32];
+        rpc_replaced.accounts[rpc_abs_idx] = OwnedAccountRecord {
+            record: AccountRecord {
+                key: rpc_abs_key,
+                owner: [0x66; 32],
+                lamports: 42_000,
+                rent_epoch: 1,
+                data_offset: 0,
+                data_len: fake_rpc_data.len() as u64,
+                last_write_slot: 0,
+                last_write_bank_id: 0,
+                write_version: 0,
+                baseline_observed_slot: 99,
+                baseline_observed_bank_id: 99,
+                covered_observed_seq: 0,
+                signature: [0u8; 64],
+                data_sha256: raw_sha256(&fake_rpc_data),
+                state: AccountState::Present,
+                source_kind: AccountSourceKind::FinalizedRpc,
+                executable: false,
+                flags: ACCOUNT_FLAG_BASELINE_PAIR,
+            },
+            data: fake_rpc_data,
+        };
+        assert!(matches!(
+            run_verify_shared_for(&rpc_replaced),
+            Err(PublicationError::InvalidAccountRecord { key, .. }) if key == rpc_abs_key
+        ));
+        assert!(matches!(
+            VerifiedPublication::verify(rpc_replaced),
+            Err(PublicationError::InvalidAccountRecord { key, .. }) if key == rpc_abs_key
+        ));
+    }
+
+    #[test]
+    fn rev_rw3_unchanged_parent_binding_rejects_clock_at_skip_gap_slot() {
+        // Parent 100 -> bank 103, synthetic zero-write Descendant (Clock admitted == 0), Clock has
+        // last_write_slot == 101 (between parent 100 and bank 103). Narrowed exemption requires
+        // last_write_slot == bank.slot (103), so 101 must be rejected with InvalidAccountRecord.
+        let base_zero = build_synthetic_descendant_inputs(8, 1, 0, 0);
+        let clock_idx =
+            base_zero.manifest.iter().position(|m| m.key == CLOCK_SYSVAR_KEY).expect("clock key");
+        assert_eq!(base_zero.key_counts[clock_idx].admitted, 0);
+
+        let mut skip_bank = make_bank(103);
+        skip_bank.parent_slot = 100;
+        skip_bank.parent_bank_id = 100;
+        skip_bank.parent_last_blockhash = [100u8; 32];
+
+        let mut skip_inputs = base_zero;
+        skip_inputs.bank = skip_bank;
+        let mut gap_clock = make_clock_acc(103);
+        gap_clock.record.last_write_slot = 101;
+        gap_clock.record.last_write_bank_id = 101;
+        gap_clock.record.covered_observed_seq = 900;
+        skip_inputs.accounts[clock_idx] = gap_clock;
+
+        let empty_events = compute_account_events_digest(&[]).expect("empty events");
+        let skip_facts = CompletionFacts {
+            kind: CompletionKind::Descendant,
+            account_fence_seq: 1010,
+            signed_callbacks: 0,
+            null_callbacks: 0,
+            expected_transactions: 0,
+            observed_transactions: 0,
+            expected_entries: 0,
+            observed_entries: 0,
+            first_account_seq: 0,
+            last_account_seq: 0,
+            duplicate_account_callbacks: 0,
+            parent_publication_id: skip_inputs.parent.as_ref().expect("parent").publication_id(),
+            account_events_digest: empty_events,
+            transactions_digest: hash_transactions(&[]).expect("tx"),
+            entries_digest: hash_entries(&[]).expect("ent"),
+            first_account_mono_ns: 0,
+            last_account_mono_ns: 0,
+            seal_mono_ns: skip_bank.processed_mono_ns + 1,
+        };
+        skip_inputs.completion = VerifiedCompletion::verify(
+            &skip_facts,
+            &skip_inputs.bank,
+            &skip_inputs.manifest,
+            &skip_inputs.key_counts,
+            &[],
+            &skip_inputs.limits,
+        )
+        .expect("verify zero-write completion for skip-gap slot 103");
+
+        let err_shared = run_verify_shared_for(&skip_inputs)
+            .expect_err("verify_shared must reject Clock at skip-gap slot 101 for bank 103");
+        assert!(
+            matches!(err_shared, PublicationError::InvalidAccountRecord { key, .. } if key == CLOCK_SYSVAR_KEY),
+            "expected InvalidAccountRecord for skip-gap Clock in verify_shared, got {err_shared:?}"
+        );
+        let err_owned = VerifiedPublication::verify(skip_inputs.clone())
+            .expect_err("owned verify must reject Clock at skip-gap slot 101 for bank 103");
+        assert!(
+            matches!(err_owned, PublicationError::InvalidAccountRecord { key, .. } if key == CLOCK_SYSVAR_KEY),
+            "expected InvalidAccountRecord for skip-gap Clock in owned verify, got {err_owned:?}"
+        );
+
+        // Positive control: Clock with last_write_slot == bank.slot (103) and bank_id == 103 passes.
+        let mut valid_skip = skip_inputs;
+        valid_skip.accounts[clock_idx].record.last_write_slot = 103;
+        valid_skip.accounts[clock_idx].record.last_write_bank_id = 103;
+        run_verify_shared_for(&valid_skip)
+            .expect("verify_shared must accept synthetic zero-write Clock at exact bank.slot");
+        VerifiedPublication::verify(valid_skip)
+            .expect("owned verify must accept synthetic zero-write Clock at exact bank.slot");
     }
 }

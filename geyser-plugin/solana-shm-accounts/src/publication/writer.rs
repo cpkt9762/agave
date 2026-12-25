@@ -11,7 +11,9 @@ use std::sync::{Arc, Mutex};
 
 use crate::publication::codec::ValidatedPage;
 #[cfg(any(test, feature = "producer"))]
-use crate::publication::codec::{VerifiedPublication, compute_manifest_digest};
+use crate::publication::codec::{
+    VerifiedParentBinding, VerifiedPublication, compute_manifest_digest,
+};
 #[cfg(any(test, feature = "producer"))]
 use crate::publication::control::{
     ControlRegionWriter, ControlSnapshot, PinServer, PublishRegistryState, RetainedGeneration,
@@ -57,6 +59,13 @@ impl PreparedGeneration {
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
         &self.bytes
+    }
+
+    /// Extracts an unforgeable [`VerifiedParentBinding`] for binding direct `Descendant`
+    /// children to this prepared generation's bank and canonical account set (N1-01).
+    #[cfg(any(test, feature = "producer"))]
+    pub fn parent_binding(&self) -> Result<VerifiedParentBinding, PublicationError> {
+        self.validated.parent_binding()
     }
 }
 

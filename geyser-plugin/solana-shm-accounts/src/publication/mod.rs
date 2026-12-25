@@ -45,7 +45,7 @@ pub mod writer;
 #[cfg(any(test, feature = "producer"))]
 pub use codec::{
     CompletionFacts, EpochKey, PublicationInputs, SharedPublicationInputs, VerifiedAccountEncoding,
-    VerifiedEpochBaselines,
+    VerifiedEpochBaselines, VerifiedParentBinding,
 };
 pub use codec::{PublicationCodec, ValidatedPage, VerifiedCompletion, VerifiedPublication};
 #[cfg(any(test, feature = "producer"))]
